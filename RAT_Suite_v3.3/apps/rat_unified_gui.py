@@ -812,6 +812,11 @@ class RATUnifiedGUI:
         self.btn_ownership.configure(text=ownership_summary(
             self.ownership_codes, bool(self.vars["ownership_include_missing"].get())) + "  \u25BE")
 
+    @staticmethod
+    def _is_state_fips(fips: str) -> bool:
+        """True for a single State's FIPS code (digits, not 00)."""
+        return fips.isdigit() and fips.zfill(2) != "00"
+
     def _county_entry_error(self):
         """Message if the County FIPS box is not blank or a valid county of
         the State entered; None if it is fine."""
