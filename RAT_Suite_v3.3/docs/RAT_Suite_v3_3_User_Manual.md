@@ -16,7 +16,7 @@ This manual explains how to install the RAT Suite, run it from the Unified GUI, 
 5. Running a job
 6. Outputs
 7. Reading the results
-8. Tools for calibration and checking
+8. Tools for checking
 9. Troubleshooting
 10. Data security
 
@@ -32,7 +32,9 @@ The RAT Suite takes Highway Performance Monitoring System (HPMS) line work, drap
 | **Plan/Profile** | One route, or part of one | Engineering plan and profile sheets (PDF), cross sections, curve and grade tables, an analytics dashboard |
 | **4D Enrichment** | A whole State, or every State | HPMS line work with elevation and reference point on every vertex (`LINESTRING ZM`), for GIS and 3D tools |
 
-The suite finds bridges and tunnels in the elevation data itself and replaces each span with a straight line between its ends, since a bare-earth elevation model shows the ground under a bridge rather than the deck. HPMS structure records and the National Bridge and Tunnel Inventories (NBI/NTI) are used to label the spans.
+The suite finds bridges and tunnels in the elevation data itself and replaces each span with a straight line between its ends, since a bare-earth elevation model shows the ground under a bridge rather than the deck. On bridges 300 ft or longer it then measures the deck from the 3DEP lidar points, where lidar is available (see 7.4). HPMS structure records and the National Bridge and Tunnel Inventories (NBI/NTI) are used to label the spans.
+
+Horizontal curves are reported from their PC to their PT, as on design plans. A curve with spirals is reported as the circular curve that would replace the spirals and arc; spirals are not reported separately.
 
 RAT results are derived from observed geometry. They are suited to screening, inventory and data review, not to design.
 
@@ -51,7 +53,7 @@ Clone the repository or download it as a ZIP file and extract it to a folder of 
 **Conda (recommended on Windows).** Conda installs the geospatial libraries most reliably:
 
 ```bash
-conda create -n rat_suite_env -c conda-forge python=3.12 geopandas rasterio fiona pyproj scipy matplotlib plotly folium contextily requests
+conda create -n rat_suite_env -c conda-forge python=3.12 geopandas rasterio fiona pyproj scipy matplotlib plotly folium contextily requests laspy lazrs-python
 conda activate rat_suite_env
 ```
 
@@ -65,6 +67,8 @@ pip install .
 ```
 
 `pip install .` installs the required packages only. The suite itself always runs from the suite folder.
+
+The `laspy` package, with LAZ support, is needed only for bridge decks from lidar. Without it the suite still runs, bridges keep the straight line between their abutments, and the Run Log says so. To add it to an existing environment: `pip install "laspy[lazrs]"`.
 
 ### 2.3 Bridge and tunnel inventories (optional)
 
@@ -87,7 +91,7 @@ The HPMS data are downloaded from the U.S. DOT data portal (Socrata). The 2024 H
   python apps/rat_unified_gui.py
   ```
 
-When the GUI opens it looks for the settings from the last run in `output/run_params.json` under the suite folder. If it finds the file, it restores those settings and lists in the Run Log any that differ from the current defaults. County FIPS, Ownership and the Plan/Profile Speed Limit are restored too; when any is set, the Run Log says so, since a whole-State run or a run on another road needs them cleared. If a saved value is a default from an earlier version, it offers to update it. Settings saved anywhere else can be loaded with **Load Config**.
+When the GUI opens it looks for the settings from the last run in `output/run_params.json` under the suite folder. If it finds the file, it restores those settings and lists in the Run Log any that differ from the current defaults. County FIPS, Ownership and the Plan/Profile Speed Limit are restored too; when any is set, the Run Log says so, since a whole-State run or a run on another road needs them cleared. If a saved value is a default from an earlier version, it offers to update it. If the saved smoothing factors differ from the national values (H 30, V 10), as settings saved by earlier versions with factors by State and functional system do, it lists them and offers to use the national values. Settings saved anywhere else can be loaded with **Load Config**.
 
 ---
 
@@ -104,7 +108,6 @@ The GUI collects the settings, saves them to `run_params.json` in the output fol
 | **Reuse existing socrata_input_extract.csv** | Skips the download and reuses the extract saved in the output folder by the previous run. The State, source, and filters of each download are saved beside the extract (`socrata_input_extract_filters.json`); if they differ from the current settings, the extract is downloaded again. |
 | **Local File** | A `.csv`, `.shp` or `.geojson` file of HPMS sections (see 4.1.1). |
 | **State FIPS** | Two-digit State code (`53` for Washington, `11` for the District of Columbia). Leave blank, or enter `ALL`, to run every State. |
-| **Reload State Factors** | Entering a State FIPS code fills the horizontal smoothing factor fields with that State's calibrated values (or the national defaults where the State has none). This button fills them again after they have been edited. Statewide runs apply each State's factors automatically. |
 | **Socrata Token** | Optional app token (see 2.4). |
 | **County FIPS** | Optional. The three-digit county code (`033` for King County, Washington; `33` or the five-digit `53033` also work) limits the run to that county's records. Needs a State FIPS. Leave it blank to run the whole State. A route that crosses the county line is cut at the line, so a curve or grade that straddles it is measured only on the county's side. Outputs go to `Output_State_XX_County_CCC` (see 6). |
 | **Ownership** | Opens a list of the HPMS ownership codes with a box for each (for example, 2: County Highway Agency, 4: City or Municipal Highway Agency). Only records owned by the checked owners are processed; **Missing** adds records with no ownership reported. All boxes are checked by default ("All owners"), which processes every record. **Select All** and **Clear All** set every box; at least one owner must be checked. |
@@ -128,7 +131,7 @@ A local file must have a route identifier column and line geometry. Common HPMS 
 | Ownership | `ownership`, `owner` (needed for an Ownership selection) |
 | Geometry (CSV) | `WKT`, `geometry`, `shape`, `the_geom`, `line` (well-known text) |
 
-A shapefile cuts field names to 10 characters (`begin_poin`, `facility_t`, `through_la`); these are read as the full HPMS names, so a shapefile exported from the portal data needs no renaming. Shapefiles and GeoJSON files in another coordinate system are reprojected to WGS 84 when read. Enter the State FIPS code for a local file whenever it is known; it selects the State's smoothing factors and bridge records. Without it, outputs are labeled `LOCAL` and national factors are used.
+A shapefile cuts field names to 10 characters (`begin_poin`, `facility_t`, `through_la`); these are read as the full HPMS names, so a shapefile exported from the portal data needs no renaming. Shapefiles and GeoJSON files in another coordinate system are reprojected to WGS 84 when read. Enter the State FIPS code for a local file whenever it is known; it selects the State's bridge records. Without it, outputs are labeled `LOCAL`.
 
 ### 4.2 Directories
 
@@ -142,7 +145,7 @@ A shapefile cuts field names to 10 characters (`begin_poin`, `facility_t`, `thro
 | Control | Use |
 | :--- | :--- |
 | **Run Alignment** | Statewide curve and grade analysis. |
-| **Run Plan/Profile** | One route, set by **Plan/Profile Route ID**. **Load Routes** fills the list from the selected input. **Begin RP** and **End RP** (miles) limit the run to part of the route; leave them blank for the whole route. **Speed Limit (mph)** is optional: enter the posted speed limit of the section (15–80 mph) to compare every vertical curve with it and to mark points where the available sight distance is less than the AASHTO stopping sight distance for that speed. Leave it blank to use the HPMS speed limit where reported, else the default for the functional class. It applies to Plan/Profile runs only. |
+| **Run Plan/Profile** | One route, set by **Plan/Profile Route ID**. **Load Routes** fills the list from the selected input. **Begin RP** and **End RP** (miles) limit the outputs to part of the route; leave them blank for the whole route. The records overlapping the range are processed whole, and a curve crossing a limit is kept whole if its midpoint is inside the range. Enter a Begin RP greater than the End RP (for example 9.62 and 5.84) to run the route in the decreasing reference point direction: curve direction, cross-section sides, grade signs and sight distance are then for that direction of travel, and the tables and sheets list reference points in decreasing order. **Speed Limit (mph)** is optional: enter the posted speed limit of the section (15–80 mph) to compare every vertical curve with it and to mark points where the available sight distance is less than the AASHTO stopping sight distance for that speed. Leave it blank to use the HPMS speed limit where reported, else the default for the functional class. It applies to Plan/Profile runs only. |
 | **Run 4D Enrichment** | Elevation and reference point on every HPMS vertex. **Customize Output Fields** chooses which HPMS fields are carried into the output. |
 | **Replace HPMS curve/grade classifications** | Available when Alignment and 4D Enrichment are both checked. The 4D output's CURVES_A–F and GRADES_A–F fields are filled from the RAT curve and grade tables instead of the values reported to HPMS. |
 
@@ -155,19 +158,20 @@ The defaults suit most work. Change one group at a time and check the effect on 
 | Group | Field | Default | Effect |
 | :--- | :--- | :---: | :--- |
 | Horizontal | Densify Spacing (ft) | 5 | Point spacing along the route before smoothing. |
-| | H Smooth Factor (FS 1) | State value | Horizontal smoothing for Interstates. Values for FS 2–7 are under Advanced Settings. |
+| | H Smooth Factor | 30 | Horizontal smoothing; one national value for every State and functional system. |
 | | H Min Delta (deg) | 3.5 | Smallest deflection angle kept as a curve. |
-| | H Min Curve Length (ft) | 100 | Shortest horizontal curve kept. |
-| Vertical | V Smooth Factor (all FS) | 10 | Vertical smoothing; one national value. |
+| | H Min Curve Length (ft) | 100 | Shortest stretch of curvature kept as a horizontal curve. The curve reported, from PC to PT, is shorter; its own minimum, 25 ft (`H_MIN_PCPT_LENGTH_FT`), is under Advanced Settings. |
+| Vertical | V Smooth Factor | 10 | Vertical smoothing; one national value. |
 | | V Min Curve Length (ft) | 200 | Shortest vertical curve kept. |
 | | V Min Grade Change (%) | 0.5 | Smallest algebraic grade difference kept as a vertical curve. |
+| | Bridge decks from lidar (3DEP) | on | Measures the deck of each bridge 300 ft or longer from lidar in place of the straight line (see 7.4). Needs network access and the `laspy` package (see 2.2). |
 | Merge & Runtime | Enable Merging | off | Joins adjacent same-direction horizontal curves into compound curves. |
 | | H Merge Gap Floor (ft), H Merge Gap (fraction of curve length) | 50, 0.25 | Largest gaps that merging bridges. |
-| | Run validation automatically | on | Runs the validator after an alignment run (see 8.4). |
+| | Run validation automatically | on | Runs the validator after an alignment run (see 8.1). |
 | | Open output folder when complete | on | |
 | | Trim Curve Endpoints | on | Moves each detected curve's ends inward to where curvature becomes significant. |
 
-**Advanced Settings** holds the remaining parameters: horizontal factors for FS 2–7, curve detection thresholds, the bridge and tunnel settings (`DIP_THRESHOLD_FT`, `STRUCTURE_EDGE_GRADE_PCT`, `BRIDGE_MAX_LEN_FT`, `TUNNEL_MAX_LEN_FT`, `STRUCTURE_MATCH_TOL_FT`), and the settings that divide long routes for parallel processing. Each is described in the Technical Manual. **Restore Defaults** in either window returns that window's fields to their defaults.
+**Advanced Settings** holds the remaining parameters: curve detection thresholds, including the 25 ft minimum PC–PT length, the bridge and tunnel settings (`DIP_THRESHOLD_FT`, `STRUCTURE_EDGE_GRADE_PCT`, `BRIDGE_MAX_LEN_FT`, `TUNNEL_MAX_LEN_FT`, `STRUCTURE_MATCH_TOL_FT`), and the settings that divide long routes for parallel processing. Each is described in the Technical Manual. **Restore Defaults** in either window returns that window's fields to their defaults.
 
 ### 4.5 Output Formats
 
@@ -200,7 +204,7 @@ The defaults suit most work. Change one group at a time and check the effect on 
 
 1. Choose the input and enter the State FIPS code.
 2. Set the Output and DEM directories.
-3. Check **Run Plan/Profile** only, click **Load Routes**, and pick the route. Enter Begin and End RP to limit the section, and, if known, the section's speed limit.
+3. Check **Run Plan/Profile** only, click **Load Routes**, and pick the route. Enter Begin and End RP to limit the section (Begin greater than End for the decreasing direction), and, if known, the section's speed limit.
 4. Under Output Formats, check **Plan/Profile PDF** and, if wanted, **Structure Span Report** and **Profile Elevations**.
 5. Click **Run Selected**.
 
@@ -213,7 +217,7 @@ A 20-mile Interstate section takes a few minutes once its elevation tiles are ca
 3. Choose the output formats.
 4. Click **Run Selected**.
 
-The run downloads the State's HPMS sections, downloads every elevation tile the State needs, then processes the routes in parallel. The first run for a large State can take over a day, most of it on the first download of elevation tiles. Subsequent runs for a large State can still take several hours to complete. How many functional classes are selected and which types of runs are selected can have a significant impact on the length of the run. The validator runs at the end if that option is on.
+The run downloads the State's HPMS sections, downloads every elevation tile the State needs, then processes the routes in parallel. With **Bridge decks from lidar** on, the first run also downloads lidar for each bridge 300 ft or longer. USGS limits how fast lidar can be requested, so this adds time on a first run (a long bridge can take 10 minutes or more); the points are kept in a `lidar` folder in the DEM Directory, and later runs read them from there. The first run for a large State can take over a day, most of it on the first download of elevation tiles. Subsequent runs for a large State can still take several hours to complete. How many functional classes are selected and which types of runs are selected can have a significant impact on the length of the run. The validator runs at the end if that option is on.
 
 ### 5.3 Every State
 
@@ -221,7 +225,7 @@ Leave State FIPS blank, or enter `ALL`. Each State is downloaded and processed i
 
 ### 5.4 Settings files
 
-Every run writes `run_params.json` to the output folder. The processing scripts read their settings from it, and it records what a run used. Runs also write the records processed (county, facility types, functional systems and owners) and their parameters onto the maps, dashboards and PDF cover pages, and give the records processed in the Run Log.
+Every run writes `run_params.json` to the output folder. The processing scripts read their settings from it, and it records what a run used. Runs also write the records processed (county, facility types, functional systems and owners) and their parameters onto the maps, dashboards and PDF cover pages, and give the records processed in the Run Log. The Run Log also lists, at the start of each run, every processing setting that differs from its default.
 
 ---
 
@@ -246,11 +250,11 @@ Every run writes `run_params.json` to the output folder. The processing scripts 
 | `alignment_dashboard_XX_…html` and `chart_*.png` | Summary dashboard. |
 | `qa_validation_report_XX_YYYYMMDD_vN.txt` | Validator report, named after the files it checked. |
 
-The horizontal curve table gives each curve's reference point limits (`Calibrated_Start_MP`, `Calibrated_End_MP`), radius (`Radius_ft`), deflection angle (`Delta`, degrees), length (`Length_ft`), direction (`Dir`) and class (`Bin`). The vertical curve table gives the entering and leaving grades, K value, sight distance provided and vertical curve class of each curve, and the grades table the percent grade and class of each segment. The GeoJSON and GeoPackage copies have the same columns with each curve's or segment's line, for use in GIS, and the curves map shows the main values when the pointer is over a curve. The 4D output (6.3) has one row per HPMS section and carries only the section's CURVES_A–F and GRADES_A–F lengths. Superelevation is measured only in Plan/Profile runs (6.2). Every column is listed in Appendix D of the Technical Manual.
+The horizontal curve table gives each curve's reference point limits from PC to PT (`Calibrated_Start_MP`, `Calibrated_End_MP`; see 7.2), radius (`Radius_ft`, the radius of the curve's main arc, which sets the class; `Min_Radius_m` is the tightest point), deflection angle (`Delta`, degrees, the full turn of the curve, spirals included), point of intersection (`PI_MP`, the reference point where the tangents on either side of the curve meet) and tangent length (`Tangent_ft`, R tan(Δ/2) as on design plans), length (`Length_ft`), direction (`Dir`) and class (`Bin`). The vertical curve table gives the entering and leaving grades, K value, sight distance provided and vertical curve class of each curve, and the grades table the percent grade and class of each segment. The GeoJSON and GeoPackage copies have the same columns with each curve's or segment's line, for use in GIS, and the curves map shows the main values when the pointer is over a curve. The 4D output (6.3) has one row per HPMS section and carries only the section's CURVES_A–F and GRADES_A–F lengths. Superelevation is measured only in Plan/Profile runs (6.2). Every column is listed in Appendix D of the Technical Manual.
 
 ### 6.2 Plan/Profile (output folder)
 
-All files share the name `plan_profile_<route>_MP_<begin>_to_<end>`:
+All files share the name `plan_profile_<route>_MP_<begin>_to_<end>`, with the Begin and End RP entered (blank: the first and last reference points of the route):
 
 | Suffix | Contents |
 | :--- | :--- |
@@ -260,7 +264,6 @@ All files share the name `plan_profile_<route>_MP_<begin>_to_<end>`:
 | `_nearby_lines.csv` | Other HPMS lines within about 400 ft (other direction, ramps, crossing roads). |
 | `_structure_spans.csv`, `_structure_spans.pdf` | Bridge and tunnel spans. |
 | `_analytics_dashboard.html` | Interactive charts of curvature, profile, sight distance and ride quality. |
-| `_calibration_dashboard.html` | A check of the horizontal smoothing factor on this route's own sample. Informational only. |
 | `_run_parameters.json` | The parameters the run used. |
 | `.pdf` | Plan and profile sheets. |
 
@@ -296,7 +299,8 @@ Vertical curves are classed with the AASHTO stopping sight distance model: a 3.5
 ### 7.2 Positions
 
 * `Calibrated_Start_MP` and `Calibrated_End_MP` give positions in HPMS reference points.
-* `Start_Dist` and `End_Dist` are distances along the processed route in meters, used internally and for checking.
+* `Start_Dist` and `End_Dist` are distances along the processed route in meters, used internally and for checking. `Run_Start_Dist` and `Run_End_Dist` give, in the same way, the longer stretch where the smoothed line's curvature is above the straight-road threshold; the PI is found from the tangents at its ends.
+* A horizontal curve runs from its PC to its PT: the points where the smoothed line's curvature reaches half the curvature of the curve's main arc. On a curve without spirals these fall at the plans' PC and PT. On a curve with spirals they fall near the middle of each spiral, at the PC and PT of the circular curve that would replace the spirals and arc, so the reported length is shorter than the plans' length from the start of the first spiral to the end of the second. HPMS reports curves and gives no instruction on spirals.
 * `Part` identifies a continuous piece of a route. A route with a gap in its line work is processed as separate parts. A piece whose records jump over reference points that other records of the route carry (a record joined out of sequence) is also cut there into separate parts, so no two parts share reference points.
 * `Grade_Pct` is positive where the road rises in the direction of increasing reference point.
 * Left and Right curve directions are as seen traveling in the direction of increasing reference point.
@@ -309,6 +313,18 @@ Each HPMS section gets the class covering most of its length (`H_Curve_Bin`, `V_
 
 The Structure Span Report lists each span with its reference point limits, length, end elevations and grade across the span. `Source_Tier` records what supported it: an HPMS structure record (`1_HPMS`), an NBI/NTI record (`2_NBI`), or the elevation data alone (`3_DIP`). `Max_Raw_Departure_Ft` is the largest difference between the span line and the bare ground under a bridge or over a tunnel. `Open_End` marks a bridge that runs off the end of the route's data, for example at a State line; the deck is then held level at the one abutment in the data.
 
+**Bridge decks from lidar.** On each bridge 300 ft or longer, the deck is measured from the lidar points where lidar is available, in place of the straight line. The vertex tables' `Elev_Source` column gives where each elevation came from:
+
+| `Elev_Source` | Meaning |
+| :--- | :--- |
+| DEM | The elevation model (no structure) |
+| Span line | Straight line across a span; no lidar used |
+| Lidar deck | Deck measured from lidar |
+| Gap line | Straight line across a stretch of deck with no lidar points (often over open water) |
+| Clearance floor | Raised to the water plus the NBI navigation clearance, the lowest the deck can be over a navigable channel |
+
+Gap lines and the clearance floor are not measured. Vertical curves on or within 200 ft of them are left out of the curve tables, and sight distance warnings there are not shown. The Run Log has a line for each bridge: the length measured, the highest measured point and the lidar projects used, or why lidar was not used. A project that could not be downloaded is named with "run again to add it"; rerunning reads what was downloaded from the cache and tries the rest.
+
 ### 7.5 Flags to review
 
 | Flag | Where | Meaning |
@@ -316,7 +332,7 @@ The Structure Span Report lists each span with its reference point limits, lengt
 | `False_Valley_Warning` | Vertical curves | A sag curve lies on a bridge span. It may be real (a bridge in a valley) or a sign that the span was not fully repaired. Check the profile sheet. |
 | `Line_Off_Road` | Plan/Profile tables and cross sections | Two or more cross sections in a row find no pavement at the HPMS line, and the road centerline far from it. The line probably follows an old alignment, or the road was rebuilt on a new alignment after the elevation data were collected (as on I-80 at Council Bluffs, Iowa). Curves and grades there describe the ground in the elevation model, not the road; check the line against current imagery. The log gives the reference point range and the PDF marks the stretch "LINE OFF ROAD?". |
 | Unknown Clearance | Intersections | Two routes cross with 5–10 ft of elevation difference: not clearly at grade or grade-separated. |
-| Sight distance warning | Plan/Profile sheets and dashboards | Points where available sight distance is under the AASHTO stopping sight distance for the speed limit entered (for example, 495 ft at 55 mph), or under 400 ft if no speed limit was entered. The cover page gives the distance used. |
+| Sight distance warning | Plan/Profile sheets and dashboards | Points where available sight distance is under the AASHTO stopping sight distance for the speed limit entered (for example, 495 ft at 55 mph), or under 400 ft if no speed limit was entered. The cover page gives the distance used. Not shown on or near a gap line or clearance floor on a bridge (see 7.4). |
 
 ### 7.6 Plan and profile sheets
 
@@ -324,7 +340,7 @@ The PDF opens with a cover page listing the route, reference point range, run da
 
 Each sheet covers 1,500 ft of road:
 
-* **Plan view (top).** True scale, the route turned to run left to right, with shaded relief behind it. It shows the smoothed centerline (black), the HPMS line (red dashes), curves (blue left, red right) with call-outs, reference point ticks every 100 ft, cross-section stations, other HPMS routes labeled by Route ID ("over" or "under" where they cross), a north arrow and a scale bar. The inset shows the sheet's location on aerial imagery.
+* **Plan view (top).** True scale, the route turned to run left to right, with shaded relief behind it. It shows the smoothed centerline (black), the HPMS line (red dashes), curves (blue left, red right) with call-outs (curve number, direction and class, PI reference point, deflection angle, radius, tangent length, length, measured superelevation and PC/PT reference points), each curve's PI marked with the tangents to it dashed, reference point ticks every 100 ft, cross-section stations, other HPMS routes labeled by Route ID ("over" or "under" where they cross), a north arrow and a scale bar. The inset shows the sheet's location on aerial imagery.
 * **Profile view (bottom).** The repaired, smoothed profile (black) over the raw elevation model (red dashes), with vertical curves (orange crests, purple sags) and their call-outs: type and class, K-value, length, grades in and out, sight distance and supported speed, and PVC/PVT reference points.
 
 Cross-section sheets follow at the back, four sections per sheet, at the same horizontal and vertical scale. They show the bare ground across the road, measured lane slopes (arrows point downhill), foreslopes, and the measured superelevation through each curve. Lane slopes that may be side slope rather than pavement are shown in gray with "?" (`Inv_Note` and `Opp_Note` = Doubtful in the cross-section table). Where HPMS has a separate line for the other direction, the section is centered between the two lines' roadways even if HPMS reports a narrow median or none.
@@ -333,31 +349,19 @@ Several display options, such as relief, terrain pages, cross-section sheets and
 
 ---
 
-## 8. Tools for calibration and checking
+## 8. Tools for checking
 
 The scripts in `tools/` are run from a terminal in the suite folder. Each has a CONFIGURATION block at the top; edit it, save, and run the script, for example:
 
 ```bash
-python tools/rat_national_calibration.py
+python tools/rat_results_validator.py
 ```
 
-### 8.1 National calibration (`rat_national_calibration.py`)
-
-Derives horizontal smoothing factors for each State and functional system from the HPMS line work, without downloading elevation data. It writes an audit CSV, the factors, a `_filled` copy of the factors with gaps filled, and a run log to `output/national_cv/`. To use new factors, copy the `_filled` file over `core/national_smoothing_factors.json`. A national run takes many hours.
-
-### 8.2 Curve-class shares (`pull_national_curve_distribution.py`)
-
-Run once per HPMS release, before calibrating. It computes the share of each curve class reported to HPMS by State and functional system, which the calibration uses to size its samples, and writes `core/national_curve_class_proportions.json`. Without that file the calibration uses larger, conservative samples.
-
-### 8.3 Calibration diagnostics (`rat_calibration_diagnostics.py`)
-
-Reads the calibration audit CSV and reports how often combinations failed to settle, how close settled results came to the consistency limit, and how much factors vary between States, with charts.
-
-### 8.4 Results validator (`rat_results_validator.py`)
+### 8.1 Results validator (`rat_results_validator.py`)
 
 Checks output files for missing columns, impossible values, gaps or overlaps in grade segments, reference point order and complete section scores. The GUI runs it after alignment runs. It writes `qa_validation_report_XX_YYYYMMDD_vN.txt` beside the files it checked and ends with PASS or FAILED. Where RAT replaced the 4D curve and grade fields and a record's CURVES_A–F or GRADES_A–F do not add up to its section length, the report lists the first 10 such records (`MAX_LISTED_ROWS` near the top of the script).
 
-### 8.5 Span check (`rat_structure_span_check.py`)
+### 8.2 Span check (`rat_structure_span_check.py`)
 
 Re-runs the bridge and tunnel detection on existing plan/profile vertex files. It is useful for trying other bridge settings on a route without rerunning it or downloading anything.
 
@@ -374,8 +378,13 @@ Re-runs the bridge and tunnel detection on existing plan/profile vertex files. I
 | "Skipped saving … Map" | An HTML map would exceed its size limit (500 MB). The same data are in the CSV and spatial files. Leave **Simplify Web Geometry** on. |
 | "Could not write …, retrying" | OneDrive, antivirus or indexing briefly locked the file. The suite retries; output folders outside synced locations avoid this. |
 | A route breaks into several `Part` values | The HPMS line work has gaps. Each piece is processed separately. |
-| Too many short horizontal curves | Raise the H Smooth Factor for that functional system, or H Min Delta or H Min Curve Length, and check on a known route. |
+| Too many short horizontal curves | Most likely on winding forest and mountain roads, where the HPMS line wavers and one curve can be split into two. Raise H Smooth Factor for that run, or H Min Delta or H Min Curve Length, and check on a known route. |
 | A bridge dip remains in a profile | See the bridge settings in Advanced Settings and the Technical Manual. `tools/rat_structure_span_check.py` tries other settings quickly. |
+| "Smoothing factors loaded from … differ from the national values" when the GUI opens | The saved settings come from an earlier version, with factors by State and functional system, or a factor was changed on purpose. Answer Yes to use the national values (H 30, V 10). |
+| "Bridge decks from lidar are on, but … laspy" in the Run Log | The `laspy` package with LAZ support is not installed (see 2.2). Bridges keep the straight line. |
+| "USGS is limiting requests (too many requests)" in the Run Log | USGS is throttling lidar downloads. The suite slows its requests and retries; a bridge still refused is tried once more at the end of its piece of road. No action is needed. |
+| "Lidar project … could not be downloaded … Run again to add it" | One lidar project for that bridge could not be downloaded; the deck is built from the others. Run again later: what was downloaded is read from the cache, and the missing project is tried again. |
+| "Bridge decks from lidar are off for the rest of this run" | Three bridges in a row could not be downloaded because of a network problem or a source being down. The remaining bridges keep the straight line. Check the network and run again. |
 | A "Speed Limit" message when a Plan/Profile run starts | The Speed Limit box holds text, or a speed outside the AASHTO stopping sight distance table (15–80 mph). Enter a speed from 15 to 80 mph, or clear the box. |
 | A "County FIPS" message when a run starts | The County FIPS box holds text or a code that is not a county of the State entered, or no State FIPS is entered. Enter the three-digit county code and the State FIPS, or clear County FIPS. |
 | "No records found for State FIPS XX, county CCC" | The data portal has no records for that county with the filters chosen. Check the county code (the county part of the FIPS code, e.g. 033 for King County, Washington) and the Ownership and filter boxes. |
