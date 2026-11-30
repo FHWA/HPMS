@@ -10,10 +10,6 @@ This document outlines planned features, algorithmic enhancements, and structura
 
 Before processing each state, check whether Output_State_XX already contains a production CSV from the current run date. If so, skip that state and log it as already complete. This makes interrupted national alignment and enrichment runs resumable without starting over.
 
-### Rural/urban bifurcation in calibration
-
-Introduce area type as a second dimension in the smoothing factor framework, allowing separate horizontal factors for rural and urban alignments within the same functional class. Requires changes to the calibration tool (`tools/rat_national_calibration.py`), `rat_core.py`, and the GUI.
-
 ### Line correction and connectivity (National Road Network work)
 
 Add the line correction and connectivity methods developed for the National Road Network (NRN) to the suite, so that a State, county or city can correct the position of its network and check its connections as well as add elevations to it. The NRN work places each line from USGS 3DEP lidar and aerial imagery: two directional lines at the center of the through lanes on a divided road, and one line at the center of the pavement on an undivided road. It then connects the corrected lines at intersections, ramps and state lines, using the alignment tool's at-grade and grade-separated results, and writes nodes, links and a review list. It has been tested so far on short pieces in Virginia, Iowa, Nebraska, Tennessee, Colorado, Alaska, Idaho and the District of Columbia; the divided-road lane model and the connectivity step are still being settled. Points to resolve before it is added: the order of the tools (curves and elevations would be better measured on the corrected line than on the HPMS line); the size and run time of lidar downloads compared with the DEM; a shared cache for lidar and imagery; the added packages it needs; and licensed imagery (Vantor imagery may be used to correct a network but may not be published, so the method must work without it). Map matching against OpenStreetMap was considered first and set aside: a proof of concept on I-80 in western Nebraska found ARNOLD offset from OSM by under 1 ft to about 44 ft, but on small local roads the OSM and other commercial linework is no better placed than HPMS. Correcting lines would also address lines on old alignments, such as I-80 in Council Bluffs, Iowa, where plan/profile runs now flag the stretch (`Line_Off_Road`) but cannot correct it.
@@ -22,9 +18,9 @@ Add the line correction and connectivity methods developed for the National Road
 
 Two curves that turn the same way with a short tangent between them are split where the smoothed line's curvature dips between them, but where the smoothing rounds the tangent into a curve nearly as sharp as the two arcs they stay one curve, with a radius larger than either arc. On the Mt. Idaho Grade Road (Idaho) the as-built plans show 50 to 160 ft tangents between same-direction curves; 9 of 10 such pairs stayed joined at the State smoothing factor. The HPMS line cannot show these tangents where its points are farther apart than the tangent (about 40 ft on average there, and up to 190 ft within curves). Corrected centerline geometry would (see Line correction and connectivity).
 
-### Design-equivalent curve ends with a spiral allowance
+### Split curves on winding roads at the national horizontal factor
 
-Curve ends are reported where the smoothed line's curvature starts and ends, which runs long because the smoothing rounds the curve into its tangents (WFL Idaho as-builts: 1.17 of plan length; OR 140: 1.22). Ends computed from the PI as PC = PI - T, PT = PC + R*Delta fix simple curves but cut the spirals off spiral curves (OR 140: 0.77 of plan length). Including a spiral of length Ls, PC = PI - (R tan(Delta/2) + Ls/2) and PT = PC + R*Delta + Ls, with Ls the AASHTO desirable length (2 s of travel at the speed limit) where RAT flags a spiral, gave curve ends within a median 23-45 ft (PC) and 34-60 ft (PT) of the plans on both plan sets (36 curves; measured ends 38-77 and 47-126 ft) and lengths 0.95-1.00 of plan. On 18 test routes at a uniform speed, however, the added spirals made 135-312 of 1,367 design curves overlap their neighbors. Before adopting: use the speed of each section (`Speed_Ref_Mph`), keep each design end within the tangent available, and test on Interstate as-built plans.
+The national horizontal smoothing factor of 30 (November 2026) replaced State factors of 75 to 150 on many forest and mountain roads. At 30 those roads have more short curves and more pairs of same-direction curves less than 200 ft apart: on the Pikes Peak Highway (MP 0-18.2), 262 short curves in place of 205 and 69 close pairs in place of 34; on Idaho route 02212AOH000, 102 close pairs in place of 61. Interstates and arterials changed little. Some of these pairs are real compound or broken-back curves and some are pieces of one curve, split where the HPMS line wavers. Test whether merging same-direction curves (`ENABLE_MERGE`, off by default) or a gap rule tied to the curve ends separates the two against as-built plans for one of these roads, before considering a separate factor for them.
 
 ### Bridges at state lines
 
@@ -58,10 +54,6 @@ The plan/profile off-road flag (`Line_Off_Road`) needs the centerline to fall we
 
 The 3DEP Elevation service fills areas without 1 m lidar from coarser data (1/3 arc-second, about 10 m, or coarser in parts of Alaska), resampled to the same 1 m grid, and the cached tiles do not record which was used. Query the service for the source resolution of each tile, store it with the tile, and report it on the vertices and curve tables so results from 10 m areas can be identified.
 
-### Smoothing factor changes within a piece of road
-
-Each continuous piece of a route is smoothed with the factor for the functional system covering the most miles of that piece, so a short stretch of a different class (an urban section of a mostly rural route) uses the other class's factor. Allow the factor to change along the piece at functional system boundaries, so each stretch is smoothed as it was calibrated.
-
 ### QA exceptions file
 
 Write a CSV of curves with physically implausible values (radius, length, K-value, grade) for review, and restore its output option in the GUI.
@@ -74,10 +66,6 @@ Where a route's digitized geometry has a physical gap that is joined as if conti
 
 On a 20-mile Nebraska I-80 test, HPMS bridge limits fell a consistent 0.04 to 0.05 mi past the bridges seen in the DEM. Determine whether this comes from HPMS data or from how mileposts are interpolated along stitched geometry, since the same effect would shift reported curve mileposts.
 
-### Curvature threshold trimming for PC/PT accuracy
-
-Identify the precise coordinate where instantaneous curvature crosses a significance threshold to eliminate endpoint displacement caused by the global spline transition.
-
 ## Long-Term Backlog (Future Exploration)
 
-* **Cloud processing.** Run national alignment and calibration in a cloud environment (Databricks) to shorten multi-day runs.
+* **Cloud processing.** Run national alignment and 4D enrichment in a cloud environment (Databricks) to shorten multi-day runs.
