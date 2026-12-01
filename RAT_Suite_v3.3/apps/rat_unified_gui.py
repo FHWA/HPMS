@@ -1924,6 +1924,9 @@ class RATUnifiedGUI:
     def _run(self):
         self._run_active = True
         run_log_handler, error_counter, run_log_path = None, None, None
+        # When the work finished. The run's closing message box waits for the
+        # user, so the Run Log's end time is taken before it is shown.
+        run_ended = None
         # Files written from here on belong to this run. The small margin
         # allows for file systems that store times to the nearest 2 seconds.
         run_started = time.time() - 2.0
@@ -2372,6 +2375,7 @@ class RATUnifiedGUI:
                     out_dir, include_4d=self.vars["do_4d"].get() and not four_d_failed,
                     since=run_started)
 
+            run_ended = datetime.now()
             n_errors = error_counter.count if error_counter else 0
             log_note = f"\n\nRun Log saved to:\n{run_log_path}" if run_log_path else ""
             if four_d_failed:
@@ -2404,7 +2408,7 @@ class RATUnifiedGUI:
         finally:
             self._run_active = False
             if run_log_handler is not None:
-                logging.info(f"Run ended {datetime.now():%Y-%m-%d %H:%M:%S}")
+                logging.info(f"Run ended {(run_ended or datetime.now()):%Y-%m-%d %H:%M:%S}")
             self._stop_run_log(run_log_handler, error_counter)
             self.btn_run.configure(state="normal")
             if hasattr(self, "status_phase") and self.status_phase.get() not in ("Complete", "Error"):
