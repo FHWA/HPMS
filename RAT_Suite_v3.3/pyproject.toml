@@ -24,7 +24,6 @@ dependencies = [
     "folium",
     "matplotlib",
     "plotly",
-    "contextily",
     "requests",
     "laspy[lazrs]",
     "Pillow",
