@@ -27,7 +27,9 @@ Checks by file:
   grades                 valid classes, lengths, no gaps or overlaps in a chunk
   4D enriched            WKT_ZM present and parseable, no all-zero Z or M rows,
                          CURVES_A-F and GRADES_A-F summing to the section length
-  vertices               mileposts increasing within each chunk (RouteId + Part)
+  vertices               mileposts running one way within each chunk (RouteId +
+                         Part); only those three columns are read, since a
+                         State's vertices file can hold millions of rows
   section scores         an A-F class on every section
   4D vs section scores   every HPMS record the alignment scored is in the 4D
                          output (both have one row per record)
@@ -36,7 +38,7 @@ Run by the Unified GUI after an alignment run, or from the command line with
 the file arguments below. Writes qa_validation_report.txt beside the files.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, November 20, 2026
+VERSION: 3.3, December 1, 2026
 """
 import os
 import re
@@ -234,6 +236,19 @@ def validate_grades(df: pd.DataFrame):
         issues.append(f"Chunks with overlapping grade segments: {len(overlap_chunks)} ({_names(overlap_chunks)})")
     return issues, warnings
 
+def read_vertex_columns(path: str) -> pd.DataFrame:
+    """RouteId, Part and Milepost of a vertices CSV, with their types given
+    so the file is read in pieces (a State's file can hold millions of rows;
+    7.3 million read this way take about 0.6 GB, against 4.5 GB letting pandas
+    guess the types from the whole file). Part and Milepost are read as text
+    if a value is not a number, and checked as numbers below."""
+    use = lambda c: c in ("RouteId", "Part", "Milepost")
+    try:
+        return pd.read_csv(path, usecols=use, dtype={"RouteId": str, "Part": float, "Milepost": float})
+    except ValueError:
+        return pd.read_csv(path, usecols=use, dtype=str)
+
+
 def validate_vertices(df: pd.DataFrame):
     issues = []
     warnings = []
@@ -253,18 +268,15 @@ def validate_vertices(df: pd.DataFrame):
             "segments). Re-run the alignment to check each piece on its own."
         )
 
-    bad_mp_routes = []
+    # Reference points run one way along a part: increasing, or decreasing
+    # throughout in a decreasing reference point plan and profile run. The
+    # differences are taken within each group, in file order, all at once.
     group_cols = ["RouteId", "Part"] if has_part else ["RouteId"]
-    for key, grp in df.groupby(group_cols):
-        rid = key[0] if has_part else key
-        # Reference points run one way along a part: increasing, or
-        # decreasing throughout in a decreasing reference point plan and
-        # profile run.
-        mp_diff = pd.to_numeric(grp["Milepost"], errors="coerce").diff().dropna()
-        if (mp_diff < 0).any() and (mp_diff > 0).any():
-            bad_mp_routes.append(str(rid))
-
-    bad_mp_routes = sorted(set(bad_mp_routes))
+    keys = [df[c] for c in group_cols]
+    mp_diff = pd.to_numeric(df["Milepost"], errors="coerce").groupby(keys).diff()
+    both = (mp_diff < 0).groupby(keys).any() & (mp_diff > 0).groupby(keys).any()
+    bad = both[both].index
+    bad_mp_routes = sorted({str(k[0] if has_part else k) for k in bad})
     if bad_mp_routes:
         scope = "within a single continuous chunk" if has_part else "route-wide"
         issues.append(
@@ -540,7 +552,7 @@ def main():
             print(f"ERROR: File not found: {args.vertices_csv}")
             had_error = True
         else:
-            vtx = pd.read_csv(args.vertices_csv, low_memory=False)
+            vtx = read_vertex_columns(args.vertices_csv)
             print(f"File: {args.vertices_csv}")
             print(f"Rows: {len(vtx):,}")
             issues, warnings = validate_vertices(vtx)
