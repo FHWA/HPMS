@@ -87,7 +87,7 @@ The suite is packaged with `pyproject.toml` and requires **Python 3.10 or later*
 * From a terminal in the suite folder: `python apps/rat_unified_gui.py`
 
 ### 2. Input source
-* **Socrata URL (default):** the HPMS dataset on the U.S. DOT data portal, `https://datahub.transportation.gov/resource/42um-tgh5.json`. Enter a two-digit **State FIPS** code, or leave it blank (or enter ALL) to run every State. A free Socrata app token is optional but reduces throttling on large downloads. Scripts run outside the GUI read the token from the `RAT_SOCRATA_TOKEN` environment variable.
+* **Socrata URL (default):** the 2025 HPMS dataset on the U.S. DOT data portal, `https://data.transportation.gov/resource/6uzi-vq42.json` (use this `/resource/<id>.json` form, not the portal's `api/v3` address). Enter a two-digit **State FIPS** code, or leave it blank (or enter ALL) to run every State. A free Socrata app token is optional but reduces throttling on large downloads. Scripts run outside the GUI read the token from the `RAT_SOCRATA_TOKEN` environment variable.
 * **Local file:** a `.csv`, `.shp`, or `.geojson` with a `RouteId` column and line geometry (WKT for CSV).
 * **Functional System / Facility Type filters** limit which roads are processed.
 * **County FIPS** (optional, e.g. `033`) limits a one-State run to one county; results go to `Output_State_XX_County_CCC`, with the same label in the file names. Routes that cross the county line are cut at the line.
