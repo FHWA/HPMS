@@ -18,7 +18,11 @@ elevation_cache/
 align_1m_cache/
 *.tif
 
-# NBI/NTI downloads; keep the download script and its instructions
+# Basemap tiles saved by the plan and profile PDF
+basemap_cache/
+
+# NBI/NTI downloads and the saved bridge/tunnel points (NBI/_rat_cache);
+# keep the download script and its instructions
 NBI/*
 !NBI/download_nbi.bat
 !NBI/README.md
@@ -35,6 +39,13 @@ build/
 dist/
 venv/
 .venv/
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
 
 # Editors and operating systems
 .vscode/
