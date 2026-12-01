@@ -32,6 +32,12 @@ page shows only the route, milepost range and date. Terrain pages and
 plan-view relief come from the cached 1 m DEM tiles, and cross-section
 sheets from the *_cross_sections.csv files, when present.
 
+Basemap tiles are kept in BASEMAP_CACHE_DIR and reused by later runs; the
+tiles every sheet needs are downloaded together, several at a time, before
+the sheets are drawn. The run prints its progress every PROGRESS_EVERY
+sheets and, at the end, how long the basemaps, the relief and the drawing
+took.
+
 The PDF covers the vertices in the CSV, which rat_plan_profile_cli.py limits
 to the Begin/End RP entered. Its file name and the cover page's reference
 point range use the range in the vertices file name. In a decreasing
@@ -40,7 +46,7 @@ vertices in that direction of travel, the profile's reference point axis
 runs from high to low, and the cover page says so.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, November 22, 2026
+VERSION: 3.3, November 30, 2026
 """
 import os
 import re
@@ -49,6 +55,7 @@ import argparse
 import math
 import datetime
 import traceback
+import threading
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -58,10 +65,11 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.patches import Rectangle
 from pyproj import Transformer
-try:
-    import contextily as cx
-except ImportError:
-    cx = None
+from concurrent.futures import ThreadPoolExecutor
+import io
+import time
+import requests
+from PIL import Image
 
 # ----------------------------
 # Path bootstrap for core import (cover page and terrain helpers)
@@ -128,11 +136,22 @@ PLAN_SHOW_PI = True             # mark each curve's PI, with the tangents to it 
 # PROFILE_ELEV_INTERVAL_FT along the route (None = off). The GUI sets this
 # with --profile_elev_interval_ft.
 PROFILE_ELEV_INTERVAL_FT = None
+
+# Basemaps (USGS The National Map tiles): the topographic map on the cover
+# page and the aerial locator on each sheet. Tiles are saved in
+# BASEMAP_CACHE_DIR (None = basemap_cache in the suite folder) and reused.
+BASEMAP_SHEET_INSETS = True     # aerial locator inset on each sheet
+BASEMAP_CACHE_DIR = None
+BASEMAP_THREADS = 8             # tiles downloaded at once
+BASEMAP_TIMEOUT_S = 15          # seconds to wait for one tile
+BASEMAP_RETRIES = 2             # further tries for a tile that fails
+PROGRESS_EVERY = 10             # print progress every this many sheets
 # ===========================================================================
 
 # --- Constants ---
 FEET_PER_METER = 3.28084
 PAGE_LENGTH_FT = 1500.0
+SHEET_SIZE_IN = (17, 11)      # plan and profile sheet (inches)
 PLAN_HALF_HEIGHT_FT = 200.0   # plan view shows this far either side of the route's chord
 PLAN_EDGE_MARGIN_FT = 15.0    # route kept at least this far inside the plan view's edges
 PLAN_TICK_FT = 100.0          # milepost ticks along the plan-view centerline
@@ -168,27 +187,135 @@ def fit_extent_to_aspect(x_min, x_max, y_min, y_max, width_in, height_in):
     return cx_ - w / 2, cx_ + w / 2, cy_ - h / 2, cy_ + h / 2
 
 
-def fetch_basemap_tiles(x_min, x_max, y_min, y_max, width_in, source):
-    """
-    Mosaics Web Mercator tiles covering the box. The zoom is chosen so one
-    tile pixel prints at about screen size (TILE_DPI) -- basemap labels are
-    designed for screens, so this keeps them legible on paper; the PDF itself
-    is still saved at PDF_DPI so nothing is lost. Returns
-    (image, (w, e, s, n)) or None if tiles can't be fetched.
-    """
-    if cx is None:
-        print("WARNING: contextily not installed -- basemaps omitted.")
-        return None
+_MERC_HALF = math.pi * 6378137.0          # half the Web Mercator world width (m)
+_TILE_PX = 256
+
+
+def basemap_zoom(x_min, x_max, width_in):
+    """Tile zoom at which one tile pixel prints at about screen size
+    (TILE_DPI) across a panel width_in inches wide. Basemap labels are
+    designed for screens, so this keeps them legible on paper; the PDF
+    itself is still saved at PDF_DPI so nothing is lost."""
     target_px = max(width_in * TILE_DPI, 256)
     m_per_px = (x_max - x_min) / target_px
     zoom = int(round(math.log2(_MERC_M_PER_PX_Z0 / max(m_per_px, 1e-6))))
-    zoom = max(1, min(zoom, USGS_MAX_ZOOM))
-    try:
-        img, ext = cx.bounds2img(x_min, y_min, x_max, y_max, zoom=zoom, source=source, ll=False)
-        return img, ext
-    except Exception as e:
-        print(f"WARNING: basemap tiles could not be fetched ({e!r}); continuing without basemap.")
-        return None
+    return max(1, min(zoom, USGS_MAX_ZOOM))
+
+
+def _tile_range(x_min, x_max, y_min, y_max, zoom):
+    """Columns and rows of the Web Mercator tiles covering the box."""
+    n = 2 ** zoom
+    size = 2 * _MERC_HALF / n
+
+    def col(x):
+        return min(n - 1, max(0, int(math.floor((x + _MERC_HALF) / size))))
+
+    def row(y):
+        return min(n - 1, max(0, int(math.floor((_MERC_HALF - y) / size))))
+
+    return range(col(x_min), col(x_max) + 1), range(row(y_max), row(y_min) + 1)
+
+
+def _basemap_cache_dir(source):
+    """Folder for one tile service's tiles (named after the service)."""
+    root = BASEMAP_CACHE_DIR or os.path.join(RAT_SUITE_DIR, "basemap_cache")
+    m = re.search(r"/services/([^/]+)/", source)
+    return os.path.join(root, m.group(1) if m else "tiles")
+
+
+def _tile_path(source, zoom, x, y):
+    return os.path.join(_basemap_cache_dir(source), str(zoom), f"{x}_{y}.tile")
+
+
+
+_sessions = threading.local()     # one HTTP session (kept-alive connection) per thread
+
+
+def _session():
+    if not hasattr(_sessions, "s"):
+        _sessions.s = requests.Session()
+        _sessions.s.headers["User-Agent"] = "FHWA-RAT-Suite"
+    return _sessions.s
+
+
+def _download_tile(source, zoom, x, y):
+    """Saves one tile in the cache if it is not there yet. Returns True if
+    the tile is in the cache."""
+    path = _tile_path(source, zoom, x, y)
+    if os.path.exists(path):
+        return True
+    url = source.format(z=zoom, x=x, y=y)
+    for attempt in range(BASEMAP_RETRIES + 1):
+        try:
+            r = _session().get(url, timeout=BASEMAP_TIMEOUT_S)
+            if r.status_code == 200 and r.content:
+                Image.open(io.BytesIO(r.content)).verify()   # a whole image, not an error page
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "wb") as f:
+                    f.write(r.content)
+                os.replace(tmp, path)
+                return True
+        except Exception:
+            pass
+        if attempt < BASEMAP_RETRIES:
+            time.sleep(1.0 + attempt)
+    return False
+
+
+def prefetch_basemap_tiles(boxes, source):
+    """Downloads the tiles of every (x_min, x_max, y_min, y_max, width_in)
+    box not already in the cache, BASEMAP_THREADS at a time. Returns the
+    number of tiles that could not be downloaded."""
+    needed = set()
+    for x_min, x_max, y_min, y_max, width_in in boxes:
+        z = basemap_zoom(x_min, x_max, width_in)
+        cols, rows = _tile_range(x_min, x_max, y_min, y_max, z)
+        needed.update((z, c, r) for c in cols for r in rows
+                      if not os.path.exists(_tile_path(source, z, c, r)))
+    if not needed:
+        return 0
+    with ThreadPoolExecutor(max_workers=BASEMAP_THREADS) as ex:
+        ok = list(ex.map(lambda t: _download_tile(source, *t), sorted(needed)))
+    return ok.count(False)
+
+
+def fetch_basemap_tiles(x_min, x_max, y_min, y_max, width_in, source):
+    """
+    Mosaics the Web Mercator tiles covering the box at basemap_zoom(), from
+    the cache, downloading any not there yet. Returns (image, (w, e, s, n))
+    in Web Mercator meters, or None if a tile can't be had.
+    """
+    prefetch_basemap_tiles([(x_min, x_max, y_min, y_max, width_in)], source)
+    z = basemap_zoom(x_min, x_max, width_in)
+    cols, rows = _tile_range(x_min, x_max, y_min, y_max, z)
+    img = np.zeros((len(rows) * _TILE_PX, len(cols) * _TILE_PX, 3), dtype=np.uint8)
+    for j, r in enumerate(rows):
+        for i, c in enumerate(cols):
+            if not _download_tile(source, z, c, r):
+                print(f"WARNING: basemap tile {z}/{r}/{c} could not be downloaded; "
+                      f"continuing without this basemap.")
+                return None
+            try:
+                with Image.open(_tile_path(source, z, c, r)) as t:
+                    tile = np.asarray(t.convert("RGB").resize((_TILE_PX, _TILE_PX)))
+            except Exception as e:
+                print(f"WARNING: basemap tile {z}/{r}/{c} could not be read ({e!r}); "
+                      f"continuing without this basemap.")
+                return None
+            img[j * _TILE_PX:(j + 1) * _TILE_PX, i * _TILE_PX:(i + 1) * _TILE_PX] = tile
+    size = 2 * _MERC_HALF / 2 ** z
+    w, n = -_MERC_HALF + cols[0] * size, _MERC_HALF - rows[0] * size
+    return img, (w, w + len(cols) * size, n - len(rows) * size, n)
+
+
+def sheet_inset_box(sub_lon, sub_lat, inset_w_in, inset_h_in):
+    """Web Mercator box of a sheet's aerial locator inset."""
+    smx, smy = to_web_mercator(sub_lon, sub_lat)
+    half_span = max(smx.max() - smx.min(), smy.max() - smy.min()) / 2 * 1.25 + 100.0
+    ccx, ccy = (smx.max() + smx.min()) / 2, (smy.max() + smy.min()) / 2
+    return fit_extent_to_aspect(ccx - half_span, ccx + half_span, ccy - half_span, ccy + half_span,
+                                inset_w_in, inset_h_in)
 
 
 def get_utm_zone(lon, lat):
@@ -434,7 +561,7 @@ def add_cross_section_sheets(pdf, stations, profiles, route_id, hc, date_str):
     n_sheets = int(math.ceil(len(stations) / XS_PER_SHEET))
     for k in range(n_sheets):
         chunk = stations.iloc[k * XS_PER_SHEET:(k + 1) * XS_PER_SHEET]
-        fig = plt.figure(figsize=(17, 11))
+        fig = plt.figure(figsize=SHEET_SIZE_IN)
         fig.add_artist(Rectangle((0.02, 0.02), 0.96, 0.96, linewidth=2, edgecolor='black',
                                  facecolor='none', transform=fig.transFigure))
         fig.text(0.05, 0.94, f"CROSS SECTIONS: {route_id}", fontsize=14, fontweight='bold')
@@ -487,7 +614,7 @@ def add_cover_page(pdf: PdfPages, route_id: str, mp_start: float, mp_end: float,
     """
     first_rp = mp_start if first_rp is None else first_rp
     last_rp = mp_end if last_rp is None else last_rp
-    fig = plt.figure(figsize=(17, 11))
+    fig = plt.figure(figsize=SHEET_SIZE_IN)
     fig.patch.set_facecolor("white")
 
     rect = Rectangle((0.02, 0.02), 0.96, 0.96, linewidth=2, edgecolor='black',
@@ -734,7 +861,7 @@ def add_terrain_page(pdf, title, subtitle, lons, lats, mps, kinds, tile_dir,
         return False
     elev_m, extent = relief
 
-    fig = plt.figure(figsize=(17, 11))
+    fig = plt.figure(figsize=SHEET_SIZE_IN)
     fig.add_artist(Rectangle((0.02, 0.02), 0.96, 0.96, linewidth=2, edgecolor='black',
                              facecolor='none', transform=fig.transFigure))
     fig.text(0.05, 0.94, title, fontsize=16, fontweight='bold')
@@ -1251,12 +1378,41 @@ def make_pdf(vertices_csv, horizontal_csv, vertical_csv, pdf_out, route_id, dem_
         idx = np.linspace(0, len(full_lon) - 1, min(len(full_lon), 3000)).astype(int)
         overview_lon, overview_lat = full_lon[idx], full_lat[idx]
 
+    # Time spent, for the summary printed at the end.
+    t_run = time.time()
+    t_spent = {"basemaps": 0.0, "relief": 0.0}
+
+    # Inset size on a sheet (inches) and the sheets' vertex masks. Sheets
+    # are measured from dist_ft[0]. Dist_Ft does not start at zero: it
+    # follows the route's starting milepost (a route starting at MP 299.98
+    # begins near 1.58 million ft).
+    inset_rect = [0.85, 0.80, 0.1, 0.15]
+    inset_w_in, inset_h_in = inset_rect[2] * SHEET_SIZE_IN[0], inset_rect[3] * SHEET_SIZE_IN[1]
+    dist_origin = dist_ft[0]
+    sheet_masks = [(dist_ft >= dist_origin + p * PAGE_LENGTH_FT) & (dist_ft < dist_origin + (p + 1) * PAGE_LENGTH_FT)
+                   for p in range(num_pages)]
+
     with PdfPages(new_pdf_out) as pdf:
+        t0 = time.time()
         add_cover_page(pdf, route_id, global_mp_start, global_mp_end, num_pages, cover_date_str, param_summary,
                         overview_lon=overview_lon, overview_lat=overview_lat,
                         first_rp=first_rp, last_rp=last_rp)
+        t_spent["basemaps"] += time.time() - t0
+
+        # Every sheet's inset tiles, downloaded together before the sheets
+        # are drawn (each sheet then reads them from the cache).
+        if BASEMAP_SHEET_INSETS:
+            t0 = time.time()
+            boxes = [sheet_inset_box(full_lon[m], full_lat[m], inset_w_in, inset_h_in) + (inset_w_in,)
+                     for m in sheet_masks if m.sum() >= 2]
+            n_fail = prefetch_basemap_tiles(boxes, USGS_IMAGERY_TILES)
+            t_spent["basemaps"] += time.time() - t0
+            if n_fail:
+                print(f"WARNING: {n_fail} basemap tile(s) could not be downloaded; "
+                      f"the sheets that need them have no aerial inset.")
 
         if tile_dir and (TERRAIN_OVERVIEW_PAGE or TERRAIN_SECTION_PAGES):
+            t0 = time.time()
             try:
                 all_lon = vtx['Lon'].to_numpy(dtype=float)
                 all_lat = vtx['Lat'].to_numpy(dtype=float)
@@ -1289,16 +1445,12 @@ def make_pdf(vertices_csv, horizontal_csv, vertical_csv, pdf_out, route_id, dem_
                                      kinds[m] if kinds is not None else None, tile_dir, 2500)
             except Exception as e:
                 print(f"WARNING: terrain pages failed ({e!r}); continuing without them.")
+            t_spent["relief"] += time.time() - t0
 
-        # Sheets are measured from dist_ft[0]. Dist_Ft does not start at
-        # zero: it follows the route's starting milepost (a route starting
-        # at MP 299.98 begins near 1.58 million ft).
-        dist_origin = dist_ft[0]
         for p in range(num_pages):
-            page_start_dist = dist_origin + p * PAGE_LENGTH_FT
-            page_end_dist = dist_origin + (p + 1) * PAGE_LENGTH_FT
-
-            mask = (dist_ft >= page_start_dist) & (dist_ft < page_end_dist)
+            if p and p % PROGRESS_EVERY == 0:
+                print(f"Sheet {p} of {num_pages} done ({(time.time() - t_run) / 60:.1f} min).", flush=True)
+            mask = sheet_masks[p]
             if not mask.any(): continue
 
             sub_x = x_ft[mask]
@@ -1340,7 +1492,7 @@ def make_pdf(vertices_csv, horizontal_csv, vertical_csv, pdf_out, route_id, dem_
                 prof_x0 = sub_mp[0]
                 prof_x1 = sub_mp[0] + rp_dir * page_mp_span
 
-                fig = plt.figure(figsize=(17, 11))
+                fig = plt.figure(figsize=SHEET_SIZE_IN)
                 rect = Rectangle((0.02, 0.02), 0.96, 0.96, linewidth=2, edgecolor='black', facecolor='none', transform=fig.transFigure)
                 fig.add_artist(rect)
                 fig.text(0.05, 0.94, f"PROJECT: {route_id}", fontsize=14, fontweight='bold')
@@ -1391,11 +1543,13 @@ def make_pdf(vertices_csv, horizontal_csv, vertical_csv, pdf_out, route_id, dem_
                 ax_plan.set_title("PLAN VIEW", fontweight='bold')
 
                 if tile_dir and PLAN_VIEW_RELIEF:
+                    t0 = time.time()
                     try:
                         draw_plan_view_relief(ax_plan, tile_dir, p_start_x, p_start_y, angle, utm_to_wgs,
                                               y_shift_ft=y_shift)
                     except Exception as e:
                         print(f"WARNING: plan-view relief failed on sheet {p + 1} ({e!r}).")
+                    t_spent["relief"] += time.time() - t0
 
                 draw_milepost_ticks(ax_plan, rot_x, rot_y, sub_dist, sub_mp, dist_origin)
 
@@ -1431,17 +1585,13 @@ def make_pdf(vertices_csv, horizontal_csv, vertical_csv, pdf_out, route_id, dem_
 
                 # Aerial locator inset: this sheet's centerline over USGS
                 # imagery, in Web Mercator so the two line up exactly.
-                inset_rect = [0.85, 0.80, 0.1, 0.15]
-                inset_w_in = inset_rect[2] * fig.get_figwidth()
-                inset_h_in = inset_rect[3] * fig.get_figheight()
-                smx, smy = to_web_mercator(sub_lon, sub_lat)
-                half_span = max(smx.max() - smx.min(), smy.max() - smy.min()) / 2 * 1.25 + 100.0
-                ccx, ccy = (smx.max() + smx.min()) / 2, (smy.max() + smy.min()) / 2
-                ix0, ix1, iy0, iy1 = fit_extent_to_aspect(ccx - half_span, ccx + half_span,
-                                                          ccy - half_span, ccy + half_span,
-                                                          inset_w_in, inset_h_in)
-                inset_tiles = fetch_basemap_tiles(ix0, ix1, iy0, iy1, inset_w_in, USGS_IMAGERY_TILES)
-                ax_inset = None
+                ax_inset = inset_tiles = None
+                if BASEMAP_SHEET_INSETS:
+                    t0 = time.time()
+                    smx, smy = to_web_mercator(sub_lon, sub_lat)
+                    ix0, ix1, iy0, iy1 = sheet_inset_box(sub_lon, sub_lat, inset_w_in, inset_h_in)
+                    inset_tiles = fetch_basemap_tiles(ix0, ix1, iy0, iy1, inset_w_in, USGS_IMAGERY_TILES)
+                    t_spent["basemaps"] += time.time() - t0
                 if inset_tiles is not None:
                     ax_inset = fig.add_axes(inset_rect, anchor='NE', zorder=1)
                     img, (bw, be, bs, bn) = inset_tiles
@@ -1541,14 +1691,23 @@ def make_pdf(vertices_csv, horizontal_csv, vertical_csv, pdf_out, route_id, dem_
                 if fig is not None:
                     plt.close(fig)
 
+        t_sheets = time.time() - t_run
+        t_xs = 0.0
         if CROSS_SECTION_SHEETS and xs_stations is not None and not xs_stations.empty:
+            t0 = time.time()
             try:
                 n_xs = add_cross_section_sheets(pdf, xs_stations, xs_profiles, route_id, hc, date_str)
                 print(f"Added {n_xs} cross-section sheet(s) ({len(xs_stations)} sections).")
             except Exception as e:
                 print(f"WARNING: cross-section sheets failed ({e!r}); continuing without them.")
                 traceback.print_exc()
-
+            t_xs = time.time() - t0
+        t_close = time.time()      # the file is written as the with block closes
+    t_total = time.time() - t_run
+    t_draw = t_sheets - t_spent["basemaps"] - t_spent["relief"]
+    print(f"PDF made in {t_total / 60:.1f} min: basemaps {t_spent['basemaps'] / 60:.1f} min, "
+          f"relief {t_spent['relief'] / 60:.1f} min, drawing the {num_pages} sheets {t_draw / 60:.1f} min, "
+          f"cross sections {t_xs / 60:.1f} min, writing the file {(time.time() - t_close) / 60:.1f} min.")
     return new_pdf_out
 
 

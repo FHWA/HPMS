@@ -24,7 +24,7 @@ it collects inputs, packages them into a JSON payload, and uses the subprocess
 module to safely execute the suite's CLI scripts in isolated memory environments.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, November 22, 2026
+VERSION: 3.3, December 1, 2026
 """
 
 import os
@@ -1824,11 +1824,18 @@ class RATUnifiedGUI:
         checked, failed = [], []
         for folder in folders:
             label = os.path.basename(folder)[len("Output_State_"):]
+            name = label.replace('_County_', ', county ')
+            # The validator's report is logged when it finishes, so its start
+            # and time taken are logged too (a long wait after "Finished
+            # State" is then seen to be the check, or not).
+            t0 = time.time()
+            logging.info(f"Checking the outputs for State {name} (started {datetime.now():%Y-%m-%d %H:%M:%S})...")
             rc, vmsg = self._run_validator(folder, include_4d=include_4d, since=since)
             if rc is None:
+                logging.info(f"No outputs from this run to check for State {name}.")
                 continue
             checked.append(label)
-            logging.info(f"=== Validation Report: State {label.replace('_County_', ', county ')} ===")
+            logging.info(f"=== Validation Report: State {name} (checked in {(time.time() - t0) / 60:.1f} min) ===")
             logging.info(vmsg if vmsg else "No validator output.")
             if rc != 0:
                 failed.append(label)
