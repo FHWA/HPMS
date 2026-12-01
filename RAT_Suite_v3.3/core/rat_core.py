@@ -25,7 +25,7 @@ calculus-based curvature analysis (kappa), and KDTree spatial indexing for
 4D geometry generation.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, November 25, 2026
+VERSION: 3.3, November 30, 2026
 """
 from typing import Dict, List, Tuple, Optional
 import math
@@ -2099,6 +2099,147 @@ def run_bounded_parallel(work_items, submit_fn, on_done, max_in_flight):
         raise
 
 
+# Columns read from the NBI and NTI files (upper case). The rest of the NBI
+# file's 120-odd columns are not read.
+_NBI_NTI_COLUMNS = {
+    "LAT_016", "LONG_017", "I13", "I14", "LATITUDE", "LAT", "LONGITUDE", "LONG", "LON",
+    "RECORD_TYPE_005A", "STRUCTURE_LEN_MT_049", "NAVIGATION_038", "NAV_VERT_CLR_MT_039", "G1",
+}
+# Each NBI/NTI file's structure points are saved in this subfolder of the
+# NBI folder after the first read, and read from there while the file is
+# unchanged (same size and modification time). Raise the version when
+# _structure_points() changes, so saved points are read again.
+NBI_CACHE_SUBFOLDER = "_rat_cache"
+_NBI_CACHE_VERSION = 1
+
+
+def _first_column(df: pd.DataFrame, names) -> pd.Series:
+    """The first of the named columns present in df, else a column of 0."""
+    for name in names:
+        if name in df.columns:
+            return df[name]
+    return pd.Series(0, index=df.index, dtype=object)
+
+
+def _structure_points(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Structure points (lon, lat, kind, length_m, nav_clear_m) from an NBI or
+    NTI table with upper-case column names; see fetch_nbi_nti_state(). NBI
+    coordinates in DDMMSS form are converted to decimal degrees (NTI
+    coordinates are already decimal). Rows without usable coordinates are
+    dropped.
+    """
+    cols = ["lon", "lat", "kind", "length_m", "nav_clear_m"]
+    is_nbi = "LAT_016" in df.columns
+    if is_nbi and "RECORD_TYPE_005A" in df.columns:
+        df = df[df["RECORD_TYPE_005A"].astype(str).str.strip() == "1"]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    # Bridge coordinates (LAT_016, LONG_017) or tunnel coordinates (I13, I14).
+    raw_lat = _first_column(df, ("LAT_016", "I13", "LATITUDE", "LAT"))
+    raw_lon = _first_column(df, ("LONG_017", "I14", "LONGITUDE", "LONG", "LON"))
+    lat = pd.to_numeric(raw_lat, errors="coerce")
+    lon = pd.to_numeric(raw_lon, errors="coerce")
+    ok = lat.notna() & lon.notna() & (raw_lat.astype(object) != 0) & (raw_lon.astype(object) != 0)
+    lat, lon = lat[ok].astype(float), lon[ok].astype(float)
+    raw_lat, raw_lon = raw_lat[ok].astype(str), raw_lon[ok].astype(str)
+
+    # NBI DDMMSS(ss) latitude and DDDMMSS(ss) longitude.
+    m = lat.abs() > 90.0
+    if m.any():
+        t = raw_lat[m].str.replace(".", "", regex=False).str.zfill(8)
+        lat[m] = (pd.to_numeric(t.str[:2], errors="coerce")
+                  + pd.to_numeric(t.str[2:4], errors="coerce") / 60.0
+                  + pd.to_numeric(t.str[4:6] + "." + t.str[6:], errors="coerce") / 3600.0)
+    m = lon > 180.0
+    if m.any():
+        t = raw_lon[m].str.replace(".", "", regex=False).str.zfill(9)
+        lon[m] = -(pd.to_numeric(t.str[:3], errors="coerce")
+                   + pd.to_numeric(t.str[3:5], errors="coerce") / 60.0
+                   + pd.to_numeric(t.str[5:7] + "." + t.str[7:], errors="coerce") / 3600.0)
+    sub = df.loc[lat.index]
+    if is_nbi:
+        kind = 1
+        length_m = pd.to_numeric(sub.get("STRUCTURE_LEN_MT_049"), errors="coerce")
+        # Item 39, navigation vertical clearance (m), where Item 38 says
+        # navigation control applies.
+        nav = pd.to_numeric(sub.get("NAV_VERT_CLR_MT_039"), errors="coerce")
+        if "NAVIGATION_038" in sub.columns:
+            nav = nav.where(sub["NAVIGATION_038"].astype(str).str.strip() == "1")
+        else:
+            nav = pd.Series(np.nan, index=sub.index)
+        nav = nav.where((nav > 0) & (nav <= 100))
+    else:
+        kind = 2
+        length_m = pd.to_numeric(sub.get("G1"), errors="coerce") / FEET_PER_METER
+        nav = pd.Series(np.nan, index=sub.index)
+    if length_m is None or np.isscalar(length_m):
+        length_m = pd.Series(np.nan, index=sub.index)
+    out = pd.DataFrame({
+        "lon": lon, "lat": lat, "kind": kind,
+        "length_m": length_m.where(length_m > 0).astype(float),
+        "nav_clear_m": nav.astype(float),
+    })
+    return out[out["lon"].notna() & out["lat"].notna()].reset_index(drop=True)
+
+
+def _read_structure_file(file_path: str) -> pd.DataFrame:
+    """Structure points of one NBI (.txt/.csv) or NTI (.xml) file."""
+    if file_path.lower().endswith((".csv", ".txt")):
+        df = pd.read_csv(file_path, dtype=str, usecols=lambda c: str(c).upper() in _NBI_NTI_COLUMNS)
+    else:
+        # The NTI XML can contain bare ampersands; escape them before parsing.
+        import xml.etree.ElementTree as ET
+        import re
+
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            xml_str = f.read()
+        xml_str = re.sub(r'&(?![A-Za-z0-9#]+;)', '&amp;', xml_str)
+        root = ET.fromstring(xml_str)
+        df = pd.DataFrame([{sub.tag: sub.text for sub in child} for child in root])
+    df.columns = [str(c).upper() for c in df.columns]
+    return _structure_points(df)
+
+
+def _cached_structure_points(file_path: str, cache_dir: str) -> pd.DataFrame:
+    """
+    Structure points of one NBI/NTI file, from the saved copy in cache_dir
+    when it was made from the same file (size and modification time) by the
+    same version of _structure_points(); otherwise read from the file and
+    saved. A saved copy that cannot be read or written is skipped.
+    """
+    import json
+    st = os.stat(file_path)
+    stamp = {"version": _NBI_CACHE_VERSION, "size": st.st_size, "mtime": st.st_mtime}
+    base = os.path.join(cache_dir, os.path.basename(file_path))
+    pts_path, meta_path = base + ".points.csv", base + ".points.json"
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            if json.load(f) == stamp:
+                pts = pd.read_csv(pts_path, dtype={"kind": int})
+                logging.info(f"Loaded bridge/tunnel locations from {os.path.basename(file_path)} "
+                             f"(saved copy, {len(pts):,} structures).")
+                return pts
+    except (OSError, ValueError):
+        pass
+    logging.info(f"Loading bridge/tunnel locations from {os.path.basename(file_path)} "
+                 f"(first read; later runs use a saved copy)...")
+    pts = _read_structure_file(file_path)
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        # Written under temporary names and then renamed, so a run reading
+        # at the same time never finds a part-written copy.
+        tmp = f"{base}.{os.getpid()}.tmp"
+        pts.to_csv(tmp, index=False)
+        os.replace(tmp, pts_path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(stamp, f)
+        os.replace(tmp, meta_path)
+    except OSError as e:
+        logging.warning(f"Could not save the bridge/tunnel locations to {cache_dir}: {e}")
+    return pts
+
+
 def fetch_nbi_nti_state(state_fips: str, bbox: tuple = None) -> gpd.GeoDataFrame:
     """
     NBI bridge and NTI tunnel locations from the files in the suite's NBI
@@ -2110,94 +2251,36 @@ def fetch_nbi_nti_state(state_fips: str, bbox: tuple = None) -> gpd.GeoDataFrame
     otherwise). Only NBI main records (Item 5A = 1) are kept; the other
     records of a structure repeat its location and carry no length.
 
+    Each file's points are saved in the NBI folder's NBI_CACHE_SUBFOLDER
+    after the first read (see _cached_structure_points), so later runs do
+    not parse the national files again.
+
     bbox, if given, is (minx, miny, maxx, maxy) in EPSG:4326, typically the
     state's or route's bounds padded by compute_padded_bbox(). The files are
     national, so the points are limited to bbox after loading. state_fips
     labels the log message.
     """
-    points = []
-
     # The NBI folder sits next to core/ in the suite folder.
     core_dir = os.path.dirname(os.path.abspath(__file__))
     suite_dir = os.path.dirname(core_dir)
     nbi_folder = os.path.join(suite_dir, "NBI")
+    cache_dir = os.path.join(nbi_folder, NBI_CACHE_SUBFOLDER)
 
+    parts = []
     if os.path.exists(nbi_folder):
-        local_files = glob.glob(os.path.join(nbi_folder, "*.*"))
-        for file_path in local_files:
-            if not (file_path.lower().endswith(".csv") or file_path.lower().endswith(".txt") or file_path.lower().endswith(".xml")):
+        for file_path in sorted(glob.glob(os.path.join(nbi_folder, "*.*"))):
+            if not file_path.lower().endswith((".csv", ".txt", ".xml")):
                 continue
-
-            logging.info(f"Loading bridge/tunnel locations from {os.path.basename(file_path)}...")
             try:
-                if file_path.lower().endswith(".csv") or file_path.lower().endswith(".txt"):
-                    df = pd.read_csv(file_path, dtype=str)
-                else:
-                    # The NTI XML can contain bare ampersands; escape them before parsing.
-                    import xml.etree.ElementTree as ET
-                    import re
-
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        xml_str = f.read()
-
-                    xml_str = re.sub(r'&(?![A-Za-z0-9#]+;)', '&amp;', xml_str)
-
-                    root = ET.fromstring(xml_str)
-                    xml_data = []
-                    for child in root:
-                        row = {sub.tag: sub.text for sub in child}
-                        xml_data.append(row)
-                    df = pd.DataFrame(xml_data)
-
-                df.columns = [str(c).upper() for c in df.columns]
-
-                is_nbi = "LAT_016" in df.columns
-                if is_nbi and "RECORD_TYPE_005A" in df.columns:
-                    df = df[df["RECORD_TYPE_005A"].astype(str).str.strip() == "1"]
-                for _, row in df.iterrows():
-                    try:
-                        # Look for Bridge Coordinates (LAT_016) OR Tunnel Coordinates (I13)
-                        raw_lat = row.get("LAT_016", row.get("I13", row.get("LATITUDE", row.get("LAT", 0))))
-                        raw_lon = row.get("LONG_017", row.get("I14", row.get("LONGITUDE", row.get("LONG", row.get("LON", 0)))))
-
-                        if pd.isna(raw_lat) or pd.isna(raw_lon) or raw_lat == 0 or raw_lon == 0:
-                            continue
-
-                        lat, lon = float(raw_lat), float(raw_lon)
-
-                        # Convert NBI DDMMSS format if necessary (Tunnels are already decimal)
-                        if abs(lat) > 90.0:
-                            lat_s = str(raw_lat).replace('.', '').zfill(8)
-                            lat = float(lat_s[:2]) + float(lat_s[2:4])/60.0 + float(lat_s[4:6] + "." + lat_s[6:])/3600.0
-                        if lon > 0 and lon > 180.0:
-                            lon_s = str(raw_lon).replace('.', '').zfill(9)
-                            lon = -(float(lon_s[:3]) + float(lon_s[3:5])/60.0 + float(lon_s[5:7] + "." + lon_s[7:])/3600.0)
-
-                        nav_m = np.nan
-                        if is_nbi:
-                            kind, length_m = 1, pd.to_numeric(row.get("STRUCTURE_LEN_MT_049"), errors="coerce")
-                            # Item 39, navigation vertical clearance (m), where
-                            # Item 38 says navigation control applies.
-                            if str(row.get("NAVIGATION_038", "")).strip() == "1":
-                                nav = pd.to_numeric(row.get("NAV_VERT_CLR_MT_039"), errors="coerce")
-                                if pd.notna(nav) and 0 < nav <= 100:
-                                    nav_m = float(nav)
-                        else:
-                            kind, length_m = 2, pd.to_numeric(row.get("G1"), errors="coerce") / FEET_PER_METER
-                        points.append({"geometry": Point(float(lon), float(lat)), "kind": kind,
-                                       "length_m": float(length_m) if pd.notna(length_m) and length_m > 0 else np.nan,
-                                       "nav_clear_m": nav_m})
-                    except (ValueError, TypeError) as e:
-                        logging.debug(f"Skipping structure with invalid coordinates: {e}")
-                        continue
-                    except Exception as e:
-                        logging.debug(f"Skipping structure record: {type(e).__name__}")
-                        continue
+                parts.append(_cached_structure_points(file_path, cache_dir))
             except Exception as e:
                 logging.warning(f"Failed to read local file {file_path}: {e}")
 
-    if points:
-        gdf = gpd.GeoDataFrame(points, crs="EPSG:4326")
+    pts = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    if len(pts):
+        gdf = gpd.GeoDataFrame(
+            pts[["kind", "length_m", "nav_clear_m"]],
+            geometry=gpd.points_from_xy(pts["lon"], pts["lat"]), crs="EPSG:4326")
         if bbox is not None:
             minx, miny, maxx, maxy = bbox
             n_before = len(gdf)
@@ -4891,6 +4974,11 @@ def analyze_vertical_parabolic(
 # (DEM with structure spans, not smoothed), so the smoothing does not
 # stretch the curves. Grades, VPI, length and K of a curve all come from the
 # one fitted profile, so A = G2 - G1 and K = L / |A| agree.
+# Every curve found is reported, with its fitted geometry: the thresholds
+# (V_MIN_GRADE_CHANGE, V_MIN_OFFSET_FT) were applied when it was found. A
+# curve keeps its type (crest or sag) and at least V_MIN_GRADE_CHANGE in the
+# fit, so on closely spaced curves the fit cannot follow roughness in the DEM
+# by turning a sag into a crest or flattening a curve away.
 V_FIT_MIN_LENGTH_FT = 50.0     # shortest fitted curve
 V_FIT_SWEEPS = 3               # passes over the VPIs
 V_FIT_START_TURN_FRACTION = 0.6  # starting length: see _vertical_start_length
@@ -4955,17 +5043,69 @@ def _profile_rows(x: np.ndarray, xn: np.ndarray, L: np.ndarray):
     return idx, w
 
 
-def _solve_nodes(x, z, xn, L):
-    """VPI and end elevations by least squares for given positions and lengths."""
+def _normal_equations(x, z, xn, L):
+    """Normal equations N z_node = b of the least-squares fit of the design
+    profile (node positions xn, curve lengths L) to the profile z at x."""
     idx, w = _profile_rows(x, xn, L)
     n = len(xn)
-    A = np.zeros((n, n))
+    N = np.zeros((n, n))
     b = np.zeros(n)
     for a_ in range(3):
         np.add.at(b, idx[:, a_], w[:, a_] * z)
         for c_ in range(3):
-            np.add.at(A, (idx[:, a_], idx[:, c_]), w[:, a_] * w[:, c_])
-    return np.linalg.lstsq(A + 1e-9 * np.eye(n), b, rcond=None)[0]
+            np.add.at(N, (idx[:, a_], idx[:, c_]), w[:, a_] * w[:, c_])
+    return N, b
+
+
+def _solve_nodes_typed(x, z, xn, L, signs, min_A):
+    """VPI and end elevations by least squares, with each VPI's grade change
+    A = G2 - G1 of the sign given (signs: +1 sag, -1 crest, 0 at the two
+    ends) and at least min_A (a fraction) in size. Solved by an active set:
+    a VPI that falls short is held at sign * min_A and the rest refitted,
+    and a held VPI is let go when the fit would pull it further past
+    min_A."""
+    N, b = _normal_equations(x, z, xn, L)
+    n = len(xn)
+    N = N + 1e-9 * np.eye(n)
+    inner = np.arange(1, n - 1)
+    # Row j of C: s_j * A_j as a combination of the node elevations, scaled
+    # by the spacing so the rows are of similar size.
+    C = np.zeros((n - 2, n))
+    for r, j in enumerate(inner):
+        d0, d1 = xn[j] - xn[j - 1], xn[j + 1] - xn[j]
+        sc = signs[j] * 0.5 * (d0 + d1)
+        C[r, j - 1], C[r, j], C[r, j + 1] = sc / d0, -sc * (1 / d0 + 1 / d1), sc / d1
+    e = min_A * 0.5 * (np.diff(xn)[:-1] + np.diff(xn)[1:])
+    held = np.zeros(n - 2, dtype=bool)
+    zn = np.linalg.solve(N, b)
+    for _ in range(3 * n):
+        if held.any():
+            Ch = C[held]
+            k = int(held.sum())
+            K = np.block([[N, -Ch.T], [Ch, np.zeros((k, k))]])
+            sol = np.linalg.lstsq(K, np.r_[b, e[held]], rcond=None)[0]
+            zn, lam = sol[:n], sol[n:]
+        else:
+            zn, lam = np.linalg.solve(N, b), np.zeros(0)
+        short = (~held) & (C @ zn < e - 1e-12)
+        if short.any():
+            held |= short
+            continue
+        if lam.size and lam.min() < -1e-12:
+            held[np.flatnonzero(held)[int(np.argmin(lam))]] = False
+            continue
+        break
+    return zn
+
+
+def _type_violation(xn, zn, signs, min_A, j_lo, j_hi) -> float:
+    """How far the VPIs j_lo to j_hi fall short of their type and the
+    smallest grade change (0 when every one is met)."""
+    v = 0.0
+    for j in range(max(1, j_lo), min(len(xn) - 2, j_hi) + 1):
+        A = (zn[j + 1] - zn[j]) / (xn[j + 1] - xn[j]) - (zn[j] - zn[j - 1]) / (xn[j] - xn[j - 1])
+        v += max(0.0, min_A - signs[j] * A)
+    return v
 
 
 def _fit_ok(xn, L, i) -> bool:
@@ -4973,13 +5113,16 @@ def _fit_ok(xn, L, i) -> bool:
     return (xn[i - 1] + L[i - 1] / 2 <= xn[i] - L[i] / 2) and (xn[i] + L[i] / 2 <= xn[i + 1] - L[i + 1] / 2)
 
 
-def _fit_node(x, z, spacing_m, xn, L, zn, i, Lmin, x_lo_i, x_hi_i, L_max_i):
+def _fit_node(x, z, spacing_m, xn, L, zn, i, Lmin, x_lo_i, x_hi_i, L_max_i, signs, min_A):
     """Searches node i's position and length with the other nodes held:
     the profile between the end of curve i-2 and the start of curve i+2
     depends only on nodes i-2 to i+2, so only that stretch is refitted (the
     elevations of nodes i-1 to i+1, with i-2 and i+2 held). The VPI stays
     between x_lo_i and x_hi_i and the length at most L_max_i (the run the
-    curve was found on)."""
+    curve was found on). A trial is compared first by how far the curves
+    i-2 to i+2 fall short of their type and smallest grade change
+    (_type_violation), then by the fit, so no move turns a sag into a crest
+    or flattens a curve away."""
     n = len(xn)
     lo_node, hi_node = max(0, i - 2), min(n - 1, i + 2)
     x_lo = xn[lo_node] + (L[lo_node] / 2 if lo_node > 0 else 0.0)
@@ -4996,29 +5139,35 @@ def _fit_node(x, z, spacing_m, xn, L, zn, i, Lmin, x_lo_i, x_hi_i, L_max_i):
         xt, Lt = xn.copy(), L.copy()
         xt[i], Lt[i] = p[0], max(Lmin, float(np.exp(p[1])))
         if not (x_lo_i <= xt[i] <= x_hi_i) or Lt[i] > L_max_i:
-            return 1e30, None
+            return (np.inf, np.inf), None
         if not (xt[i - 1] < xt[i] < xt[i + 1]) or not _fit_ok(xt, Lt, i):
-            return 1e30, None
+            return (np.inf, np.inf), None
         idx, w = _profile_rows(xs, xt, Lt)
         rhs = zs.copy()
         for j in held:
             rhs -= (w * (idx == j)).sum(axis=1) * zn[j]
         M = np.stack([(w * (idx == j)).sum(axis=1) for j in free], axis=1)
         sol, *_ = np.linalg.lstsq(M, rhs, rcond=None)
-        return float(np.sum((M @ sol - rhs) ** 2)), sol
+        zt = zn.copy()
+        zt[free] = sol
+        viol = _type_violation(xt, zt, signs, min_A, i - 2, i + 2)
+        return (round(viol, 9), float(np.sum((M @ sol - rhs) ** 2))), sol
+
+    def better(r, best):
+        return r[0] < best[0] - 1e-9 or (abs(r[0] - best[0]) <= 1e-9 and r[1] < best[1] - 1e-12)
 
     # Pattern search: moves the VPI by +-dx and scales the length by f,
     # keeping any improvement, halving the steps when neither helps.
     cur = (xn[i], L[i])
     best, sol_best = rss(np.array([cur[0], np.log(cur[1])]))
-    if best >= 1e30:
+    if not np.isfinite(best[0]):
         return
     dx, f = max(spacing_m, 0.25 * L[i]), 1.5
     for _ in range(60):
         moved = False
         for cand in ((cur[0] + dx, cur[1]), (cur[0] - dx, cur[1]), (cur[0], cur[1] * f), (cur[0], max(Lmin, cur[1] / f))):
             r, sol = rss(np.array([cand[0], np.log(cand[1])]))
-            if r < best - 1e-12:
+            if better(r, best):
                 best, sol_best, cur, moved = r, sol, cand, True
                 break
         if not moved:
@@ -5036,10 +5185,9 @@ def fit_vertical_curves(curves: List[Dict], z_fit: np.ndarray, z_smooth: np.ndar
     Fits the vertical curves found by analyze_vertical_parabolic() as a
     design profile (see the notes above). z_fit is the profile fitted to
     (the repaired DEM profile), z_smooth the smoothed profile the curves
-    were found on (for the starting lengths). Every curve stays in the
-    fitted profile; those whose fitted grade change falls under
-    V_MIN_GRADE_CHANGE, or whose middle offset falls under V_MIN_OFFSET_FT,
-    are not reported.
+    were found on (for the starting lengths). Every curve found is
+    reported, with its fitted geometry; each keeps its type (crest or sag)
+    and at least V_MIN_GRADE_CHANGE in the fit.
     Returns curve records as analyze_vertical_parabolic() does, with
     Start_Dist / End_Dist at the PVC / PVT and Run_Start_Dist /
     Run_End_Dist at the run the curve was found on.
@@ -5077,25 +5225,21 @@ def fit_vertical_curves(curves: List[Dict], z_fit: np.ndarray, z_smooth: np.ndar
         xn[i] = min(max(xn[i], x_lo[i]), x_hi[i])
         L[i] = min(L[i], L_max[i])
     min_A = float(params.get("V_MIN_GRADE_CHANGE", 0.5)) / 100.0
-    min_E_m = float(params.get("V_MIN_OFFSET_FT", 0.10)) / FEET_PER_METER
-    zn = _solve_nodes(x, z, xn, L)
+    signs = np.r_[0.0, [1.0 if c["Type"] == "SAG" else -1.0 for c in cs], 0.0]
+    zn = _solve_nodes_typed(x, z, xn, L, signs, min_A)
     for _ in range(V_FIT_SWEEPS):
         for i in range(1, len(xn) - 1):
             if _fit_ok(xn, L, i):
-                _fit_node(x, z, spacing_m, xn, L, zn, i, Lmin, x_lo[i], x_hi[i], L_max[i])
-    zn = _solve_nodes(x, z, xn, L)
+                _fit_node(x, z, spacing_m, xn, L, zn, i, Lmin, x_lo[i], x_hi[i], L_max[i], signs, min_A)
+    zn = _solve_nodes_typed(x, z, xn, L, signs, min_A)
     g = np.diff(zn) / np.diff(xn)
     out = []
     for j in range(1, len(xn) - 1):
         g1, g2 = g[j - 1] * 100.0, g[j] * 100.0
         A_pct = g2 - g1
         length = float(L[j])
-        # Every curve stays in the fitted profile; those that come out too
-        # slight are not reported, as in analyze_vertical_parabolic().
-        if abs(A_pct) / 100.0 < min_A or abs(A_pct) / 100.0 * length / 8.0 < min_E_m:
-            continue
         length_ft = length * FEET_PER_METER
-        vtype = "CREST" if A_pct < 0 else "SAG"
+        vtype = cs[j - 1]["Type"]
         ssd = sight_distance_provided(length_ft, A_pct, vtype)
         speed = design_speed_supported(ssd)
         out.append({

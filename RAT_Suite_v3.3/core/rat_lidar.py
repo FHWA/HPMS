@@ -27,7 +27,7 @@ Needs laspy with a LAZ backend: pip install "laspy[lazrs]". Without it the
 RAT Suite keeps the straight lines and says so in the Run Log.
 
 CREATED BY: FHWA OHPI.
-VERSION: 3.3, November 25, 2026
+VERSION: 3.3, December 1, 2026
 """
 
 import os
@@ -1358,8 +1358,15 @@ LIDAR_MAX_GRADE = 0.15
 # NBI Item 39 values above this (m) are not a clearance (999.9 and the like).
 LIDAR_MAX_NAV_CLEARANCE_M = 100.0
 # Downloads: octree levels down to points about LIDAR_EPT_RESOLUTION_M apart;
-# at most LIDAR_MAX_PROJECTS projects per window, newest first (older ones
-# fill bins the newer ones lack); projects not in the Amazon copy are read
+# at most LIDAR_MAX_PROJECTS projects per window, newest first. An older
+# project is read only while the newer ones leave part of the span without
+# deck points: no bins at all, or a stretch longer than LIDAR_MAX_INTERP_FT
+# between bins or between a span end and the nearest bin (it then fills the
+# bins the newer ones lack). Older projects are often not in the Amazon copy
+# and come as whole tiles from USGS, which limits requests; reading them
+# for every bridge made the lidar most of a State run's time (Rhode Island,
+# November 2026: 3.7 hours waiting on the 2011 survey, which added 131 bins
+# to 26 of 110 decks). Projects not in the Amazon copy are read
 # from whole USGS tiles (LIDAR_TILE_FALLBACK) when they total no more than
 # LIDAR_MAX_TILE_MB, requests LIDAR_TILE_PAUSE_S apart.
 LIDAR_EPT_RESOLUTION_M = 0.5
@@ -1437,15 +1444,21 @@ def _write_json_atomic(path: str, data) -> None:
     _move_into_place(tmp, path)
 
 
-def fetch_window_points(area_wgs, cache_dir: str, label: str = "") -> List[Dict]:
+def fetch_window_points(area_wgs, cache_dir: str, label: str = "", enough=None) -> List[Dict]:
     """
     Lidar point files for an area (EPSG:4326 polygon), newest project first:
     [{"project", "year", "source" ("aws" or "usgs tiles"), "files": [...]}].
+    enough(entries), if given, is asked after each project: when it returns
+    True the older projects are not read (lidar_bridge_decks stops once the
+    newer projects cover the span). Without it, up to LIDAR_MAX_PROJECTS
+    projects are read.
     Projects are found through The National Map; points come from the Amazon
     copy of 3DEP, read for the area only, else from whole USGS tiles clipped
     to it (LIDAR_TILE_FALLBACK, LIDAR_MAX_TILE_MB). Results are kept in
     cache_dir (an index file per area and one LAZ file per project), so a
-    later run reads them from disk. An empty listing is not kept: The National
+    later run reads them from disk; the index also lists the projects not
+    read, so a later run with a different enough() reads them then. An
+    empty listing is not kept: The National
     Map sometimes lists nothing for an area it lists at other times, so the
     next run asks again.
     A project that cannot be downloaded is listed with an "error" and the
@@ -1464,8 +1477,13 @@ def fetch_window_points(area_wgs, cache_dir: str, label: str = "") -> List[Dict]
         if os.path.exists(index_path):
             try:
                 with open(index_path, encoding="utf-8") as f:
-                    entries = json.load(f)
-                if entries and all(os.path.exists(p) for e in entries for p in e.get("files", [])):
+                    saved = json.load(f)
+                # Index: {"entries": [...], "not_read": [projects]}; before
+                # December 2026 a plain list (every project was read).
+                entries, not_read = ((saved, []) if isinstance(saved, list)
+                                     else (saved.get("entries", []), saved.get("not_read", [])))
+                if (entries and all(os.path.exists(p) for e in entries for p in e.get("files", []))
+                        and (not not_read or (enough is not None and enough(entries)))):
                     found[:] = [entries]
                     return True
             except (OSError, ValueError):
@@ -1477,25 +1495,29 @@ def fetch_window_points(area_wgs, cache_dir: str, label: str = "") -> List[Dict]
     if not _claim_or_wait(index_path, cached):
         return found[0]
     try:
-        return _fetch_window(area_wgs, cache_dir, label, key, index_path)
+        return _fetch_window(area_wgs, cache_dir, label, key, index_path, enough)
     finally:
         _release(index_path)
 
 
-def _fetch_window(area_wgs, cache_dir: str, label: str, key: str, index_path: str) -> List[Dict]:
+def _fetch_window(area_wgs, cache_dir: str, label: str, key: str, index_path: str, enough=None) -> List[Dict]:
     """fetch_window_points once the area is claimed."""
     tnm_pacer = DownloadPacer(LIDAR_TNM_PAUSE_S, shared_path=os.path.join(cache_dir, "_pace_tnm.json"))
     items = query_tnm_lidar(area_wgs.bounds, empty_retries=LIDAR_TNM_EMPTY_RETRIES,
                             empty_wait_s=LIDAR_TNM_EMPTY_WAIT_S, attempts=2, pacer=tnm_pacer)
     tiles = list_lidar_tiles(items, area_wgs)
-    entries, failures = [], []
+    entries, failures, not_read = [], [], []
     if not tiles.empty:
         order = (tiles.groupby("project").agg(year=("year", "max"), pub=("publication_date", "max"),
                                              mb=("size_mb", "sum"))
                  .sort_values(["year", "pub"], ascending=False))
         pacer = DownloadPacer(LIDAR_TILE_PAUSE_S, shared_path=os.path.join(cache_dir, "_pace_usgs.json"))
+        projects = list(order.index)[:LIDAR_MAX_PROJECTS]
         with requests.Session() as s:
-            for project in list(order.index)[:LIDAR_MAX_PROJECTS]:
+            for k, project in enumerate(projects):
+                if entries and enough is not None and enough(entries):
+                    not_read = projects[k:]
+                    break
                 pdir = os.path.join(cache_dir, _safe_name(project))
                 os.makedirs(pdir, exist_ok=True)
                 entry = {"project": project, "year": int(order.loc[project, "year"]), "files": []}
@@ -1512,7 +1534,7 @@ def _fetch_window(area_wgs, cache_dir: str, label: str, key: str, index_path: st
             logging.warning(f"Lidar project {e['project']} for a bridge on {label} could not be downloaded "
                             f"({e['error']}); the deck is built from the other projects. Run again to add it.")
     if entries and not failures:
-        _write_json_atomic(index_path, entries)
+        _write_json_atomic(index_path, {"entries": entries, "not_read": not_read})
     return entries
 
 
@@ -1667,6 +1689,57 @@ def _span_runs(kind: np.ndarray, which: int = 1) -> List[Tuple[int, int]]:
     return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1) - 1))
 
 
+def _project_deck_bins(entry: Dict, to_utm_from, tree, xy, tx, ty, z_raw, a: int, b: int,
+                       a0: int, b0: int, bin_pts: int, n: int):
+    """
+    Deck bins of one lidar project for the span a..b of a profile (see
+    lidar_bridge_decks): {bin number: deck elevation (ft)}, the project's
+    vertical shift from the DEM (ft), and a note if it was not used (its
+    ground more than LIDAR_DATUM_MAX_FT from the DEM). Deck-class points
+    within LIDAR_DECK_HALF_WIDTH_FT of the line; bins with none are taken
+    from unclassified points well above the DEM ground.
+    """
+    parts = [p for p in (_load_points(f, to_utm_from) for f in entry.get("files", [])) if p]
+    if not parts:
+        return {}, 0.0, None
+    P = {k: np.concatenate([p[k] for p in parts]) for k in ("x", "y", "z", "cls")}
+    dist, idx = tree.query(np.c_[P["x"], P["y"]])
+    idx = np.clip(idx, 0, n - 1)
+    off_ft = ((P["x"] - xy[idx, 0]) * ty[idx] - (P["y"] - xy[idx, 1]) * tx[idx]) * _FT_PER_M
+    z_ft = P["z"] * _FT_PER_M
+    ground_ft = z_raw[idx] * _FT_PER_M
+    inside = (idx >= a) & (idx <= b)
+    g = ((P["cls"] == LIDAR_CLASS_GROUND) & (np.abs(off_ft) <= LIDAR_GROUND_OFFSET_FT)
+         & ~inside & (idx >= a0) & (idx <= b0))
+    shift = 0.0
+    if g.sum() >= LIDAR_MIN_GROUND_POINTS:
+        shift = float(np.median(z_ft[g] - ground_ft[g]))
+        if abs(shift) > LIDAR_DATUM_MAX_FT:
+            return {}, shift, f"{entry['project']}: ground {shift:+.1f} ft from the DEM"
+    band = inside & (np.abs(off_ft) <= LIDAR_DECK_HALF_WIDTH_FT)
+    deck = band & (P["cls"] == LIDAR_CLASS_DECK)
+    bins = _robust_bins((idx[deck] - a) // bin_pts, z_ft[deck] - shift)
+    # Bins with no deck-class points: unclassified points well above the
+    # DEM ground (projects that classify decks only in part).
+    other = (band & np.isin(P["cls"], LIDAR_CLASSES_UNCLASSIFIED)
+             & (z_ft - ground_ft >= LIDAR_ABOVE_GROUND_FT))
+    if other.any():
+        for k, val in _robust_bins((idx[other] - a) // bin_pts, z_ft[other] - shift).items():
+            bins.setdefault(k, val)
+    return bins, shift, None
+
+
+def _deck_covered(keys, a: int, b: int, bin_pts: int, interp_pts: float) -> bool:
+    """True when deck bins (bin numbers keys, counted from span start a)
+    leave no stretch longer than interp_pts points without a bin, between
+    bins or between a span end and the nearest bin; an older lidar project
+    would then add nothing but bins inside short joins."""
+    if not keys:
+        return False
+    pos = np.minimum(a + np.array(sorted(keys)) * bin_pts + bin_pts / 2.0, b)
+    return bool(np.max(np.diff(np.r_[a, pos, b])) <= interp_pts)
+
+
 def lidar_bridge_decks(z_fixed: np.ndarray, z_raw: np.ndarray, kind: np.ndarray,
                        coords_m_raw: List[Tuple[float, float]], spacing_m: float, utm_epsg: int,
                        cache_dir: str, params: Dict, records: Optional[List[Dict]] = None,
@@ -1680,7 +1753,9 @@ def lidar_bridge_decks(z_fixed: np.ndarray, z_raw: np.ndarray, kind: np.ndarray,
     2 tunnel); coords_m_raw: the densified HPMS line in UTM (utm_epsg);
     records: structure records from rat_core.build_structure_mask (NBI points
     carry "nav_clear_m"). Bridges shorter than LIDAR_MIN_SPAN_FT (params) are
-    left as they are. A span that reaches the start or end of the profile
+    left as they are. Projects are taken newest first, and an older one only
+    while the newer ones leave part of the span without deck points
+    (_deck_covered); it then fills the bins they lack. A span that reaches the start or end of the profile
     (a bridge running off the data at a State line) has no abutment at that
     end: the measured deck is not checked against it and is carried level
     from the nearest measured point out to the end (a gap line if that is
@@ -1750,8 +1825,25 @@ def lidar_bridge_decks(z_fixed: np.ndarray, z_raw: np.ndarray, kind: np.ndarray,
         a0, b0 = max(0, a - pad), min(n - 1, b + pad)
         area_utm = LineString(xy[a0:b0 + 1]).buffer(LIDAR_WINDOW_HALF_WIDTH_FT / _FT_PER_M)
         area_wgs = reproject(area_utm, to_wgs)
+        # Each project's deck bins, worked out once (entry_bins) and used
+        # both to decide whether an older project is needed and to merge.
+        memo = {}
+
+        def entry_bins(entry):
+            k = (entry["project"], tuple(entry.get("files", [])))
+            if k not in memo:
+                memo[k] = _project_deck_bins(entry, to_utm_from, tree, xy, tx, ty, z_raw, a, b, a0, b0, bin_pts, n)
+            return memo[k]
+
+        def covered(entries):
+            merged_keys = set()
+            for entry in entries:
+                merged_keys.update(entry_bins(entry)[0])
+            return _deck_covered(merged_keys, a, b, bin_pts, interp_pts)
+
         try:
-            entries = point_source(area_wgs) if point_source else fetch_window_points(area_wgs, cache_dir, label)
+            entries = (point_source(area_wgs) if point_source
+                       else fetch_window_points(area_wgs, cache_dir, label, enough=covered))
             _network_failures = 0
         except Exception as e:
             why = f"{type(e).__name__}: {str(e)[:160]}"
@@ -1774,48 +1866,28 @@ def lidar_bridge_decks(z_fixed: np.ndarray, z_raw: np.ndarray, kind: np.ndarray,
             note["reason"] = "no lidar covers the bridge"
             continue
 
+        # Newest first; older projects only until the deck is covered (the
+        # same rule as the download, so a cache holding more projects from
+        # an earlier run gives the same deck).
         merged: Dict[int, float] = {}
-        used = []
-        missing = [e["project"] for e in entries if e.get("error") and not e.get("files")]
-        partly = [e["project"] for e in entries if e.get("error") and e.get("files")]
-        if missing:
-            note["missing"] = missing
-        if partly:
-            note["partly"] = partly
+        used, considered = [], []
         for entry in entries:
-            parts = [p for p in (_load_points(f, to_utm_from) for f in entry.get("files", [])) if p]
-            if not parts:
-                continue
-            P = {k: np.concatenate([p[k] for p in parts]) for k in ("x", "y", "z", "cls")}
-            dist, idx = tree.query(np.c_[P["x"], P["y"]])
-            idx = np.clip(idx, 0, n - 1)
-            off_ft = ((P["x"] - xy[idx, 0]) * ty[idx] - (P["y"] - xy[idx, 1]) * tx[idx]) * _FT_PER_M
-            z_ft = P["z"] * _FT_PER_M
-            ground_ft = z_raw[idx] * _FT_PER_M
-            inside = (idx >= a) & (idx <= b)
-            g = ((P["cls"] == LIDAR_CLASS_GROUND) & (np.abs(off_ft) <= LIDAR_GROUND_OFFSET_FT)
-                 & ~inside & (idx >= a0) & (idx <= b0))
-            shift = 0.0
-            if g.sum() >= LIDAR_MIN_GROUND_POINTS:
-                shift = float(np.median(z_ft[g] - ground_ft[g]))
-                if abs(shift) > LIDAR_DATUM_MAX_FT:
-                    note.setdefault("rejected", []).append(
-                        f"{entry['project']}: ground {shift:+.1f} ft from the DEM")
-                    continue
-            band = inside & (np.abs(off_ft) <= LIDAR_DECK_HALF_WIDTH_FT)
-            deck = band & (P["cls"] == LIDAR_CLASS_DECK)
-            bins = _robust_bins((idx[deck] - a) // bin_pts, z_ft[deck] - shift)
-            # Bins with no deck-class points: unclassified points well above
-            # the DEM ground (projects that classify decks only in part).
-            other = (band & np.isin(P["cls"], LIDAR_CLASSES_UNCLASSIFIED)
-                     & (z_ft - ground_ft >= LIDAR_ABOVE_GROUND_FT))
-            if other.any():
-                for k, val in _robust_bins((idx[other] - a) // bin_pts, z_ft[other] - shift).items():
-                    bins.setdefault(k, val)
+            considered.append(entry)
+            bins, shift, rejected = entry_bins(entry)
+            if rejected:
+                note.setdefault("rejected", []).append(rejected)
             new = {k: v for k, v in bins.items() if k not in merged}
             if new:
                 merged.update(new)
                 used.append(f"{entry['project']} ({len(new)} bins, ground {shift:+.2f} ft)")
+            if _deck_covered(set(merged), a, b, bin_pts, interp_pts):
+                break
+        missing = [e["project"] for e in considered if e.get("error") and not e.get("files")]
+        partly = [e["project"] for e in considered if e.get("error") and e.get("files")]
+        if missing:
+            note["missing"] = missing
+        if partly:
+            note["partly"] = partly
         if not merged:
             note["reason"] = "no deck points in the lidar"
             continue
