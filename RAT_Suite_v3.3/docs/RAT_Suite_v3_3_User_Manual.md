@@ -53,7 +53,7 @@ Clone the repository or download it as a ZIP file and extract it to a folder of 
 **Conda (recommended on Windows).** Conda installs the geospatial libraries most reliably:
 
 ```bash
-conda create -n rat_suite_env -c conda-forge python=3.12 geopandas rasterio fiona pyproj scipy matplotlib plotly folium contextily requests laspy lazrs-python
+conda create -n rat_suite_env -c conda-forge python=3.12 geopandas rasterio fiona pyproj scipy matplotlib plotly folium requests pillow laspy lazrs-python
 conda activate rat_suite_env
 ```
 
@@ -74,11 +74,13 @@ The `laspy` package, with LAZ support, is needed only for bridge decks from lida
 
 On Windows, double-click `NBI/download_nbi.bat`. It downloads the current National Bridge Inventory delimited file (about 150 MB) and the National Tunnel Inventory file from FHWA into the `NBI` folder. To use another year, change `YEAR` at the top of the batch file. Keep only one year's files in the folder, since every `.txt`, `.csv` and `.xml` file there is read.
 
+The first run after the files are added takes a few seconds longer while it reads them; it saves the bridge and tunnel locations in `NBI/_rat_cache`, and later runs read that copy in under a second. A new year's file is read again.
+
 The inventories are optional. Without them the suite still finds bridges and tunnels from the elevation data, logs a warning, and labels the spans from HPMS records only.
 
 ### 2.4 Socrata app token (optional)
 
-The HPMS data are downloaded from the U.S. DOT data portal (Socrata). The 2024 HPMS data for all roads is available at: https://data.transportation.gov/Roadways-and-Bridges/HPMS-Spatial-All-Sections-2024/42um-tgh5. Downloads work without a token, but large ones are throttled. A free app token can be requested from the portal and entered in the GUI. Scripts run outside the GUI read the token from the `RAT_SOCRATA_TOKEN` environment variable.
+The HPMS data are downloaded from the U.S. DOT data portal (Socrata). The 2025 HPMS data for all roads is available at: https://data.transportation.gov/Roadways-and-Bridges/HPMS-Spatial-All-Sections-2025/6uzi-vq42. Downloads work without a token, but large ones are throttled. A free app token can be requested from the portal and entered in the GUI. Scripts run outside the GUI read the token from the `RAT_SOCRATA_TOKEN` environment variable.
 
 ---
 
@@ -104,7 +106,7 @@ The GUI collects the settings, saves them to `run_params.json` in the output fol
 | Control | Use |
 | :--- | :--- |
 | **Use Socrata URL / Use Local File** | Choose where the HPMS data come from. |
-| **Socrata URL** | The HPMS dataset on the U.S. DOT data portal. The default, `https://datahub.transportation.gov/resource/42um-tgh5.json`, is the 2024 national HPMS release. |
+| **Socrata URL** | The HPMS dataset on the U.S. DOT data portal. The default, `https://data.transportation.gov/resource/6uzi-vq42.json`, is the 2025 national HPMS release. Use the address ending in `/resource/<id>.json`; the portal's newer `api/v3` address and GeoJSON downloads do not work with RAT. The Run Log gives the address each download came from. |
 | **Reuse existing socrata_input_extract.csv** | Skips the download and reuses the extract saved in the output folder by the previous run. The State, source, and filters of each download are saved beside the extract (`socrata_input_extract_filters.json`); if they differ from the current settings, the extract is downloaded again. |
 | **Local File** | A `.csv`, `.shp` or `.geojson` file of HPMS sections (see 4.1.1). |
 | **State FIPS** | Two-digit State code (`53` for Washington, `11` for the District of Columbia). Leave blank, or enter `ALL`, to run every State. |
@@ -217,7 +219,7 @@ A 20-mile Interstate section takes a few minutes once its elevation tiles are ca
 3. Choose the output formats.
 4. Click **Run Selected**.
 
-The run downloads the State's HPMS sections, downloads every elevation tile the State needs, then processes the routes in parallel. With **Bridge decks from lidar** on, the first run also downloads lidar for each bridge 300 ft or longer. USGS limits how fast lidar can be requested, so this adds time on a first run (a long bridge can take 10 minutes or more); the points are kept in a `lidar` folder in the DEM Directory, and later runs read them from there. The first run for a large State can take over a day, most of it on the first download of elevation tiles. Subsequent runs for a large State can still take several hours to complete. How many functional classes are selected and which types of runs are selected can have a significant impact on the length of the run. The validator runs at the end if that option is on.
+The run downloads the State's HPMS sections, downloads every elevation tile the State needs, then processes the routes in parallel. With **Bridge decks from lidar** on, the first run also downloads lidar for each bridge 300 ft or longer. USGS limits how fast lidar can be requested, so this adds time on a first run (a long bridge can take 10 minutes or more); the points are kept in a `lidar` folder in the DEM Directory, and later runs read them from there. An older lidar survey is downloaded only where the newest leaves part of a bridge without points, since older surveys usually come from the slower USGS server. The first run for a large State can take over a day, most of it on the first download of elevation tiles. Subsequent runs for a large State can still take several hours to complete. How many functional classes are selected and which types of runs are selected can have a significant impact on the length of the run. The validator runs at the end if that option is on.
 
 ### 5.3 Every State
 
@@ -345,7 +347,9 @@ Each sheet covers 1,500 ft of road:
 
 Cross-section sheets follow at the back, four sections per sheet, at the same horizontal and vertical scale. They show the bare ground across the road, measured lane slopes (arrows point downhill), foreslopes, and the measured superelevation through each curve. Lane slopes that may be side slope rather than pavement are shown in gray with "?" (`Inv_Note` and `Opp_Note` = Doubtful in the cross-section table). Where HPMS has a separate line for the other direction, the section is centered between the two lines' roadways even if HPMS reports a narrow median or none.
 
-Several display options, such as relief, terrain pages, cross-section sheets and other routes, are set in the CONFIGURATION block at the top of `apps/rat_plan_profile_report_pdf.py`.
+The basemap tiles for the cover map and the locator insets are downloaded from USGS The National Map and saved in `basemap_cache` in the suite folder, so a second PDF of the same road does not download them again. The Run Log shows the PDF's progress every 10 sheets and, at the end, how long the basemaps, the relief and the drawing took. If the basemap server is slow or unreachable, the sheets are drawn without the locator insets after a short wait.
+
+Several display options, such as relief, terrain pages, cross-section sheets, the locator insets (`BASEMAP_SHEET_INSETS`) and other routes, are set in the CONFIGURATION block at the top of `apps/rat_plan_profile_report_pdf.py`.
 
 ---
 
@@ -359,7 +363,7 @@ python tools/rat_results_validator.py
 
 ### 8.1 Results validator (`rat_results_validator.py`)
 
-Checks output files for missing columns, impossible values, gaps or overlaps in grade segments, reference point order and complete section scores. The GUI runs it after alignment runs. It writes `qa_validation_report_XX_YYYYMMDD_vN.txt` beside the files it checked and ends with PASS or FAILED. Where RAT replaced the 4D curve and grade fields and a record's CURVES_A–F or GRADES_A–F do not add up to its section length, the report lists the first 10 such records (`MAX_LISTED_ROWS` near the top of the script).
+Checks output files for missing columns, impossible values, gaps or overlaps in grade segments, reference point order and complete section scores. The GUI runs it after alignment runs. It writes `qa_validation_report_XX_YYYYMMDD_vN.txt` beside the files it checked and ends with PASS or FAILED. The Run Log shows when the check of each State starts and how long it took. Where RAT replaced the 4D curve and grade fields and a record's CURVES_A–F or GRADES_A–F do not add up to its section length, the report lists the first 10 such records (`MAX_LISTED_ROWS` near the top of the script).
 
 ### 8.2 Span check (`rat_structure_span_check.py`)
 
