@@ -30,7 +30,7 @@ the same output. Elevations come from the USGS 3DEP 1 m DEM, cached in
 align_1m_cache under the DEM directory.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, November 25, 2026
+VERSION: 3.3, December 1, 2026
 """
 import os
 import glob
@@ -61,6 +61,7 @@ if RAT_SUITE_DIR not in sys.path:
     sys.path.insert(0, RAT_SUITE_DIR)
 
 from core.rat_core import (
+    SOCRATA_DEFAULT,
     build_params,
     SIGHT_WARNING_FT,
     sight_warning_mask,
@@ -245,7 +246,6 @@ def assign_section_scores(
 # ===========================================================================
 # CONSTANTS & DEFAULTS
 # ===========================================================================
-SOCRATA_DEFAULT = "https://datahub.transportation.gov/resource/42um-tgh5.json"
 ALL_FIPS = [
     "01", "02", "04", "05", "06", "08", "09", "10", "11", "12",
     "13", "15", "16", "17", "18", "19", "20", "21", "22", "23",

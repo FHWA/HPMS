@@ -60,7 +60,9 @@ from core.rat_core import (
 )
 from core.rat_lidar import lidar_package_problem
 
-SOCRATA_DEFAULT = "https://datahub.transportation.gov/resource/42um-tgh5.json"
+# Same as core.rat_core.SOCRATA_DEFAULT (HPMS Spatial All Sections - 2025); the
+# GUI does not load the core when it starts, so the address is repeated here.
+SOCRATA_DEFAULT = "https://data.transportation.gov/resource/6uzi-vq42.json"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s: %(message)s")
 
 # Values that were defaults in earlier versions. A saved settings file still
@@ -1737,14 +1739,15 @@ class RATUnifiedGUI:
         self.btn_run.configure(state="disabled")
         threading.Thread(target=self._run, daemon=True).start()
 
-    def _run_validator(self, out_dir, include_4d=True, since=None):
-        """Runs tools/rat_results_validator.py on the newest outputs in
-        out_dir. include_4d=False leaves out the 4D CSV (4D not run, or
-        failed, this time), so an older one is not checked by mistake.
-        With since (a time.time() value), only files written at or after
-        that time are considered, so files left by an earlier run are never
-        checked. Returns (returncode, message), or (None, "") when out_dir
-        holds no files to check."""
+    def _validator_command(self, out_dir, include_4d=True, since=None):
+        """The command that runs tools/rat_results_validator.py on the
+        newest outputs in out_dir, as (command, error): (None, None) when
+        out_dir holds no files to check, (None, message) when the validator
+        is not found. include_4d=False leaves out the 4D CSV (4D not run, or
+        failed, this time), so an older one is not checked by mistake. With
+        since (a time.time() value), only files written at or after that
+        time are considered, so files left by an earlier run are never
+        checked."""
         # rat_results_validator.py is in tools/; apps/ and the suite folder
         # are also checked.
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1764,7 +1767,7 @@ class RATUnifiedGUI:
 
         if validator_script is None:
             checked = ", ".join(os.path.join(d, "rat_results_validator.py") for d in candidate_dirs)
-            return 1, f"Validator script not found. Checked: {checked}"
+            return None, f"Validator script not found. Checked: {checked}"
 
         h_files, v_files, g_files, e_files, vtx_files, score_files = [], [], [], [], [], []
 
@@ -1803,11 +1806,8 @@ class RATUnifiedGUI:
         if score_files: cmd += ["--scores_csv", _latest(score_files)]
 
         if len(cmd) == 2:
-            return None, ""
-
-        p = self._run_child(cmd)
-        msg = (p.stdout or "") + ("\n" + p.stderr if p.stderr else "")
-        return p.returncode, msg.strip()
+            return None, None
+        return cmd, None
 
     def _validate_run(self, out_dir, include_4d, since):
         """
@@ -1825,15 +1825,22 @@ class RATUnifiedGUI:
         for folder in folders:
             label = os.path.basename(folder)[len("Output_State_"):]
             name = label.replace('_County_', ', county ')
+            cmd, error = self._validator_command(folder, include_4d=include_4d, since=since)
+            if error:
+                logging.error(error)
+                failed.append(label)
+                checked.append(label)
+                continue
+            if cmd is None:
+                continue        # no outputs from this run in this folder
             # The validator's report is logged when it finishes, so its start
             # and time taken are logged too (a long wait after "Finished
             # State" is then seen to be the check, or not).
             t0 = time.time()
             logging.info(f"Checking the outputs for State {name} (started {datetime.now():%Y-%m-%d %H:%M:%S})...")
-            rc, vmsg = self._run_validator(folder, include_4d=include_4d, since=since)
-            if rc is None:
-                logging.info(f"No outputs from this run to check for State {name}.")
-                continue
+            p = self._run_child(cmd)
+            rc = p.returncode
+            vmsg = ((p.stdout or "") + ("\n" + p.stderr if p.stderr else "")).strip()
             checked.append(label)
             logging.info(f"=== Validation Report: State {name} (checked in {(time.time() - t0) / 60:.1f} min) ===")
             logging.info(vmsg if vmsg else "No validator output.")
