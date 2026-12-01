@@ -25,7 +25,7 @@ calculus-based curvature analysis (kappa), and KDTree spatial indexing for
 4D geometry generation.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, November 30, 2026
+VERSION: 3.3, December 1, 2026
 """
 from typing import Dict, List, Tuple, Optional
 import math
@@ -117,7 +117,10 @@ DEFAULT_SPEED_BY_FS_MPH = {1: 75, 2: 65, 3: 55, 4: 45, 5: 35, 6: 30, 7: 25}
 SIGHT_WARNING_FT = 400.0
 # ===========================================================================
 
-SOCRATA_DEFAULT = "https://datahub.transportation.gov/resource/42um-tgh5.json"
+# HPMS Spatial All Sections - 2025 on the U.S. DOT data portal (the 2024
+# release, used during development, was datahub.transportation.gov 42um-tgh5).
+# The GUI keeps its own copy of this address (it does not load the core at start).
+SOCRATA_DEFAULT = "https://data.transportation.gov/resource/6uzi-vq42.json"
 
 DEFAULTS = {
     # --- Geometry preprocessing ---
@@ -1446,7 +1449,7 @@ def fetch_socrata_state(
     params = {"$limit": 100_000, "$offset": 0, "$where": where_clause, "$order": "shapeid"}
 
     where = f"State FIPS {state_fips}" + (f", county {county_fips}" if county_fips else "")
-    logging.info(f"Fetching Socrata data for {where}...")
+    logging.info(f"Fetching Socrata data for {where} from {url or SOCRATA_DEFAULT}...")
     rows = _socrata_rows(url or SOCRATA_DEFAULT, token, params, progress_callback)
     if not rows:
         raise ValueError(f"No records found for {where}.")

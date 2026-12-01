@@ -1328,6 +1328,10 @@ LIDAR_DECK_HALF_WIDTH_FT = 20.0
 LIDAR_BIN_FT = 25.0
 LIDAR_BIN_OUTLIER_FT = 3.0
 LIDAR_MIN_BIN_POINTS = 5
+# Fewest deck bins for a lidar deck. One bin is a single elevation, not a
+# measured deck (Delaware, December 2026: a 725 ft bridge "measured" from one
+# bin, logged as 0 ft measured); such a span is left to rat_core.
+LIDAR_MIN_DECK_BINS = 2
 LIDAR_SPIKE_FT = 2.0
 # ASPRS classes: 2 ground, 17 bridge deck. Projects that do not classify
 # decks: unclassified points (0, 1) at least LIDAR_ABOVE_GROUND_FT above the
@@ -1734,7 +1738,7 @@ def _deck_covered(keys, a: int, b: int, bin_pts: int, interp_pts: float) -> bool
     leave no stretch longer than interp_pts points without a bin, between
     bins or between a span end and the nearest bin; an older lidar project
     would then add nothing but bins inside short joins."""
-    if not keys:
+    if len(keys) < LIDAR_MIN_DECK_BINS:
         return False
     pos = np.minimum(a + np.array(sorted(keys)) * bin_pts + bin_pts / 2.0, b)
     return bool(np.max(np.diff(np.r_[a, pos, b])) <= interp_pts)
@@ -1890,6 +1894,10 @@ def lidar_bridge_decks(z_fixed: np.ndarray, z_raw: np.ndarray, kind: np.ndarray,
             note["partly"] = partly
         if not merged:
             note["reason"] = "no deck points in the lidar"
+            continue
+        if len(merged) < LIDAR_MIN_DECK_BINS:
+            note["reason"] = (f"{len(merged)} deck bin in the lidar "
+                              f"(at least {LIDAR_MIN_DECK_BINS} are needed)")
             continue
 
         keys = np.array(sorted(merged))
