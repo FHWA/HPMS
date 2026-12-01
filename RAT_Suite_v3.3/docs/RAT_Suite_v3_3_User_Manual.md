@@ -336,6 +336,8 @@ Gap lines and the clearance floor are not measured. Vertical curves on or within
 | Unknown Clearance | Intersections | Two routes cross with 5–10 ft of elevation difference: not clearly at grade or grade-separated. |
 | Sight distance warning | Plan/Profile sheets and dashboards | Points where available sight distance is under the AASHTO stopping sight distance for the speed limit entered (for example, 495 ft at 55 mph), or under 400 ft if no speed limit was entered. The cover page gives the distance used. Not shown on or near a gap line or clearance floor on a bridge (see 7.4). |
 
+**Short, sharp horizontal curves near bridges and intersections.** A class E or F horizontal curve less than about 100 ft long, next to a bridge or an intersection, is often a kink in the HPMS linework rather than a curve in the road. RAT measures the line as drawn, so a bend in the line where two pieces of linework meet, or where a line was edited around a structure, comes out as a sharp curve. On RI 114 at the Mount Hope Bridge (route 40111880A, RP 9.461–9.473), a 60 ft class F curve with a 126 ft radius comes from two heading breaks of 18° and 22° in the line within 10 ft, just before the span. Check such curves against current imagery before using them; the fix belongs in the HPMS geometry.
+
 ### 7.6 Plan and profile sheets
 
 The PDF opens with a cover page listing the route, reference point range, run date, the speed limit entered (if any) with the sight distance warning distance, the records processed (county, facility types and owners), and every parameter the run used, with an overview map. When the 1 m tiles are cached, a shaded-relief terrain overview follows, with section pages for long routes.
