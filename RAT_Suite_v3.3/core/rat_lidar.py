@@ -27,7 +27,7 @@ Needs laspy with a LAZ backend: pip install "laspy[lazrs]". Without it the
 RAT Suite keeps the straight lines and says so in the Run Log.
 
 CREATED BY: FHWA OHPI.
-VERSION: 3.3, December 1, 2026
+VERSION: 3.3, December 2, 2026
 """
 
 import os
@@ -615,6 +615,47 @@ def read_tile_crs(path: str):
         return None
 
 
+def header_for_writing(header, crs=None):
+    """A copy of a LAS/LAZ header to write a subset of its points with, that
+    still states the coordinate system.
+
+    LAS 1.4 files may keep the coordinate system in an extended VLR, stored
+    after the points (found in the 2025 Oregon project OR_SouthEast_D22).
+    laspy writes only the header's ordinary VLRs when points are written with
+    a copied header, so a file clipped from such a tile stated no coordinate
+    system, and its points were not used.  The coordinate-system records are
+    moved into the ordinary VLRs of the copy (allowed in LAS 1.4).  If the
+    copy still states none and crs is given, crs is written into it."""
+    import copy
+    from laspy.vlrs.known import (WktCoordinateSystemVlr, GeoKeyDirectoryVlr,
+                                  GeoDoubleParamsVlr, GeoAsciiParamsVlr)
+    crs_types = (WktCoordinateSystemVlr, GeoKeyDirectoryVlr, GeoDoubleParamsVlr, GeoAsciiParamsVlr)
+    out = copy.deepcopy(header)
+    evlrs = list(getattr(out, "evlrs", None) or [])
+    moved = [v for v in evlrs if isinstance(v, crs_types)]
+    if moved:
+        for v in moved:
+            out.vlrs.append(v)
+        out.evlrs = type(out.vlrs)([v for v in evlrs if not isinstance(v, crs_types)])
+    try:
+        has_crs = out.parse_crs() is not None
+    except Exception:
+        has_crs = False
+    if not has_crs and crs is not None:
+        out.add_crs(crs)
+    return out
+
+
+def add_crs_to_file(path: str, crs) -> None:
+    """Writes crs into a LAS/LAZ file that states no coordinate system (in place)."""
+    import laspy
+    las = laspy.read(path)
+    las.header = header_for_writing(las.header, crs)
+    tmp = _tmp_path(path)
+    las.write(tmp)
+    _move_into_place(tmp, path)
+
+
 # A coordinate system worked out from a tile's extent must place the tile
 # within this share of its own width of where USGS lists it.
 CRS_MATCH_TOLERANCE = 0.05
@@ -708,7 +749,6 @@ def clip_laz_to_corridor(src_path: str, dst_path: str, corridor_wgs, crs=None,
     tile's coordinate system (read from the file if None). When it was worked
     out rather than read (crs_source "inferred"), it is written into the
     clipped file's header so later steps can read it."""
-    import copy
     import laspy
 
     if crs is None:
@@ -717,9 +757,7 @@ def clip_laz_to_corridor(src_path: str, dst_path: str, corridor_wgs, crs=None,
         raise ValueError("no coordinate system")
     with laspy.open(src_path) as reader:
         header = reader.header
-        out_header = copy.deepcopy(header)
-        if crs_source != "file":
-            out_header.add_crs(crs)
+        out_header = header_for_writing(header, crs)
         to_tile = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
         poly = reproject(corridor_wgs, to_tile)
         shapely.prepare(poly)
@@ -927,13 +965,7 @@ def fetch_ept_area(name: str, info: dict, area_wgs, out_path: str, label: str = 
                 done += 1
                 if pts is not None and len(pts):
                     if writer is None:
-                        out_header = copy.deepcopy(header)
-                        try:
-                            has_crs = out_header.parse_crs() is not None
-                        except Exception:
-                            has_crs = False
-                        if not has_crs:
-                            out_header.add_crs(crs)
+                        out_header = header_for_writing(header, crs)
                         writer = laspy.open(tmp, mode="w", header=out_header)
                     if (np.allclose(header.scales, out_header.scales)
                             and np.allclose(header.offsets, out_header.offsets)
@@ -1167,6 +1199,16 @@ def fetch_tiles(rows: list, lidar_dir: str, corridor_wgs, pacer: DownloadPacer,
         if os.path.exists(clip_path):
             if read_tile_crs(clip_path) is not None:
                 logging.info(f"[{k}/{n}] {row.tile}: already clipped, skipped.")
+                return
+            # Clipped by a version that dropped a coordinate system kept in an
+            # extended VLR (header_for_writing): the system read from the tile is
+            # in the results of that run, so it is written into the clipped file.
+            prev = results.get(row.tile, {})
+            if (str(prev.get("crs_source")) == "file" and str(prev.get("crs") or "") not in ("", "nan")
+                    and str(prev.get("clipped")) == "True"):
+                add_crs_to_file(clip_path, CRS.from_user_input(prev["crs"]))
+                logging.info(f"[{k}/{n}] {row.tile}: already clipped; the coordinate system read from the "
+                             f"tile ({prev['crs']}) written into the clipped file.")
                 return
             # An earlier version kept tiles with no stated coordinate system
             # whole, under the clipped name. Clip them now.
@@ -1563,6 +1605,11 @@ def _fetch_project(entry: Dict, project: str, tiles, order, s, pacer, pdir: str,
         os.makedirs(raw_dir, exist_ok=True)
         for row in tiles[tiles["project"] == project].itertuples(index=False):
             out = os.path.join(pdir, f"{key}_{row.tile}")
+            if os.path.exists(out) and read_tile_crs(out) is None:
+                # clipped by a version that dropped a coordinate system kept in an
+                # extended VLR (header_for_writing): its points could not be used
+                logging.info(f"    {os.path.basename(out)} states no coordinate system; clipped again.")
+                os.remove(out)
             if not os.path.exists(out):
                 raw = os.path.join(raw_dir, row.tile)
                 download_shared(row.url, raw, s, pacer, attempts=4)
