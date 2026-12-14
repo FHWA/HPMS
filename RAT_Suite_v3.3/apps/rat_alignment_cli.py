@@ -30,7 +30,7 @@ the same output. Elevations come from the USGS 3DEP 1 m DEM, cached in
 align_1m_cache under the DEM directory.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, December 1, 2026
+VERSION: 3.3, December 14, 2026
 """
 import os
 import glob
@@ -105,6 +105,7 @@ from core.rat_core import (
     STRUCTURE_TIER_LABELS,
     STRUCTURE_KIND_LABELS,
     STRUCTURE_RECORD_LABELS,
+    map_network_crossings,
 )
 from core.rat_lidar import ELEV_SOURCE_LABELS
 from core.rat_param_summary import build_run_param_summary, render_param_panel_html
@@ -1809,18 +1810,7 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
     # ==================================================================
     if not df_vtx.empty and "Lon" in df_vtx.columns:
         logging.info(f"[{state_fips}] Building KDTree to map interchange topology for {len(df_vtx):,} vertices...")
-        from scipy.spatial import cKDTree
 
-        # NaN, not the text "None", so points with no crossing stay null
-        # before any CSV round trip.
-        df_vtx["Topology_Node"] = np.nan
-        df_vtx["Intersecting_Route"] = np.nan
-
-        pts = df_vtx[["Lon", "Lat"]].to_numpy()
-        tree = cKDTree(pts)
-
-        routes = df_vtx["RouteId"].to_numpy()
-        elevs = df_vtx["Elev_Ft"].to_numpy()
         # A point is on a structure if a bridge/tunnel span was detected
         # there or an HPMS/NBI record matches it (e.g. a bridge over it).
         on_structure = np.zeros(len(df_vtx), dtype=bool)
@@ -1829,59 +1819,14 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
         if "Structure_Record" in df_vtx.columns:
             on_structure |= df_vtx["Structure_Record"].to_numpy() != "None"
 
-        topology = np.full(len(df_vtx), np.nan, dtype=object)
-        intersecting = np.full(len(df_vtx), np.nan, dtype=object)
-        elev_diff = np.full(len(df_vtx), np.nan, dtype=float)
-
-        interchange_count = 0
-        at_grade_count = 0
-        unknown_count = 0
-
-        # query_ball_point() in blocks rather than query_pairs(), which
-        # builds every pair at once and runs out of memory on a large
-        # state (98.8 million vertices).
-        CHUNK = 10_000
-        n = len(pts)
-        for start in range(0, n, CHUNK):
-            end = min(start + CHUNK, n)
-            neighbors_list = tree.query_ball_point(pts[start:end], r=0.000045)
-            for local_idx, neighbors in enumerate(neighbors_list):
-                i = start + local_idx
-                for j in neighbors:
-                    if j <= i:   # process each pair once
-                        continue
-                    r1, r2 = routes[i], routes[j]
-                    if r1 == r2:
-                        continue
-                    dz = abs(elevs[i] - elevs[j])
-
-                    # A structure at either point (a detected span or an
-                    # HPMS/NBI record) makes the crossing grade-separated,
-                    # whatever the elevation difference. At some stacked
-                    # interchanges (I-5 x I-210, the I-10 x I-110 Four
-                    # Level) the matched points' elevations do not show the
-                    # deck height.
-                    has_structure = on_structure[i] or on_structure[j]
-
-                    if has_structure or dz > 10.0:
-                        topo_type = "Grade-Separated"
-                        interchange_count += 1
-                    elif dz <= 5.0:
-                        topo_type = "At-Grade"
-                        at_grade_count += 1
-                    else:
-                        # 5-10 ft: could be an at-grade crossing with DEM
-                        # noise, road crown or a slight offset between the
-                        # two centerlines. Reported for review.
-                        topo_type = "Unknown Clearance"
-                        unknown_count += 1
-
-                    topology[i] = topo_type
-                    topology[j] = topo_type
-                    intersecting[i] = r2
-                    intersecting[j] = r1
-                    elev_diff[i] = dz
-                    elev_diff[j] = dz
+        # The crossings and their classes (core.rat_core.map_network_crossings,
+        # shared, so every script that classes a crossing decides it the same way).
+        topology, intersecting, elev_diff, topo_counts = map_network_crossings(
+            df_vtx["Lon"].to_numpy(), df_vtx["Lat"].to_numpy(), df_vtx["RouteId"].to_numpy(),
+            df_vtx["Elev_Ft"].to_numpy(), on_structure)
+        interchange_count = topo_counts["Grade-Separated"]
+        at_grade_count = topo_counts["At-Grade"]
+        unknown_count = topo_counts["Unknown Clearance"]
 
         df_vtx["Topology_Node"] = topology
         df_vtx["Intersecting_Route"] = intersecting
