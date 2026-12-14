@@ -2,7 +2,7 @@
 ## Technical Manual
 
 *Federal Highway Administration, Office of Highway Policy Information*
-*December 2, 2026*
+*December 14, 2026*
 
 ---
 
@@ -268,7 +268,7 @@ The tools in Table 1-2 rely on the shared modules in Table 1-3. These hold the p
 
 | Module | Used by | Purpose | Section |
 | :--- | :--- | :--- | :--- |
-| `core/rat_core.py` | All tools | Data loading, continuity chunks, DEM tiles, smoothing, bridge and tunnel repair, curve and grade detection, sight distance, smoothing factors | Chapters 2 to 5 |
+| `core/rat_core.py` | All tools | Data loading, continuity chunks, DEM tiles, smoothing, bridge and tunnel repair, curve and grade detection, sight distance, smoothing factors, crossing classes | Chapters 2 to 5, 7 |
 | `core/rat_lidar.py` | Alignment, Plan and Profile | 3DEP lidar download and bridge deck elevations | 5.2.11 |
 | `core/rat_cross_section.py` | Plan and Profile, 4D Enrichment | Cross sections, measured superelevation, nearby lines, over/under labels; DEM sampling for the 4D fallback | Chapters 6, 7, 8 |
 | `core/rat_structure_report.py` | Alignment, Plan and Profile | Bridge and tunnel span list and span report PDF | 10.6 |
@@ -1805,6 +1805,8 @@ from the two routes' smoothed elevations in feet (`Elev_Diff_Ft`). The crossing 
 - **At-Grade** if $\Delta z$ is 5 feet or less.
 - **Unknown Clearance** if $\Delta z$ is between 5 and 10 feet. A difference of this size can come from DEM noise, road crown, or a small offset between the two centerlines, so these crossings are reported for review.
 
+The rule and the crossing search are in `core/rat_core.py` (`classify_crossing` and `map_network_crossings`, with the limits `CROSSING_AT_GRADE_FT`, `CROSSING_SEPARATED_FT` and `CROSSING_SEARCH_DEG`), so any script that classes a crossing uses the same limits.
+
 Each vertex at a crossing also records the other route (`Intersecting_Route`). The crossings GeoPackage and the crossing map keep one point for each pair of routes, with both routes' reference points and elevations where both routes' points were found. Where two routes cross more than once, only one of the crossings appears in these two outputs; all of them remain in the vertex table.
 
 ### 7.2 Nearby Lines in the Plan and Profile Tool
@@ -2436,8 +2438,8 @@ Table B-2 lists fixed values in the code that a user would not normally change.
 | Fitted curve type and grade change | Type as found; at least `V_MIN_GRADE_CHANGE` | Design profile fit | 5.5.3 |
 | Starting vertical curve length | 60 % of the grade change, half the central rate | Design profile fit | 5.5.3 |
 | PI deflection limit | 170 degrees | No PI or tangent length at or above it | 4.4.3 |
-| Crossing search radius | 0.000045 degree | Network crossings | 7.1 |
-| Crossing classes | 5 ft, 10 ft | At-grade and grade-separated limits | 7.1 |
+| `CROSSING_SEARCH_DEG` (core) | 0.000045 degree | Network crossings | 7.1 |
+| `CROSSING_AT_GRADE_FT`, `CROSSING_SEPARATED_FT` (core) | 5 ft, 10 ft | At-grade and grade-separated limits | 7.1 |
 | Over/under | 30 degrees, 30 ft, 150 ft, 60 to 150 ft, 15 ft | Nearby line crossings | 7.2.2 |
 | Cross sections | Table B-3 | | 6 |
 | DEM folder retries | 3, 6, 12, 24, 48 s | Waits before a run stops for a lost DEM folder | 2.5.1 |
