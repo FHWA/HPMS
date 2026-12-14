@@ -25,7 +25,7 @@ calculus-based curvature analysis (kappa), and KDTree spatial indexing for
 4D geometry generation.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, December 1, 2026
+VERSION: 3.3, December 14, 2026
 """
 from typing import Dict, List, Tuple, Optional
 import math
@@ -46,7 +46,7 @@ from shapely.ops import substring
 from scipy.interpolate import UnivariateSpline
 from scipy.ndimage import distance_transform_edt
 from scipy.signal import butter, filtfilt
-from scipy.stats import linregress
+from scipy.stats import linregress, theilslopes
 from pyproj import Transformer
 from scipy.spatial import cKDTree
 
@@ -5579,6 +5579,120 @@ def smooth_plan_profile_from_linestring(
         "iri_proxy_in": iri_proxy,
         "available_sight_dist_ft": asd_array
     }
+
+# ---------------------------------------------------------------------------
+# Crossings: at grade or grade separated
+# ---------------------------------------------------------------------------
+# Used by the alignment tool (network crossings, Technical Manual 7.1) and by any
+# other script that classes a crossing, so that all decide it the same way.  The rule:
+#   Grade-Separated    a structure at either road (a detected bridge or tunnel span,
+#                      or an HPMS or NBI/NTI structure record), or the two roads more
+#                      than CROSSING_SEPARATED_FT apart in height
+#   At-Grade           CROSSING_AT_GRADE_FT or less apart
+#   Unknown Clearance  in between (DEM or lidar noise, road crown, or a small offset
+#                      between the two centerlines): reported for review
+CROSSING_SEARCH_DEG = 0.000045    # vertices of two routes this close (about 16 ft N-S) are at a crossing
+CROSSING_AT_GRADE_FT = 5.0
+CROSSING_SEPARATED_FT = 10.0
+# Height of a road at a crossing from its own elevations beside the crossing
+# (road_height_at_crossing): at an overpass the elevations right at the crossing
+# can be the other road's (the deck over it, or the road under it), so each side's
+# approach is fitted between these distances from the crossing and carried to it.
+CROSSING_APPROACH_FT = (30.0, 200.0)
+CROSSING_APPROACH_MIN_POINTS = 5
+
+
+def classify_crossing(elev_diff_ft: float, on_structure: bool = False) -> str:
+    """At-Grade, Grade-Separated or Unknown Clearance for a crossing whose two
+    roads are elev_diff_ft apart in height (a structure decides it whatever the
+    height difference, because at some stacked interchanges the elevations do not
+    show the deck height: I-5 x I-210, the I-10 x I-110 Four Level).  A height difference that is not known (NaN) with no
+    structure gives Unknown Clearance."""
+    if on_structure:
+        return "Grade-Separated"
+    if elev_diff_ft is None or not np.isfinite(elev_diff_ft):
+        return "Unknown Clearance"
+    dz = abs(float(elev_diff_ft))
+    if dz > CROSSING_SEPARATED_FT:
+        return "Grade-Separated"
+    if dz <= CROSSING_AT_GRADE_FT:
+        return "At-Grade"
+    return "Unknown Clearance"
+
+
+def map_network_crossings(lon: np.ndarray, lat: np.ndarray, routes: np.ndarray,
+                          elev_ft: np.ndarray, on_structure: np.ndarray,
+                          radius_deg: float = CROSSING_SEARCH_DEG, chunk: int = 10_000):
+    """The alignment tool's network crossings (Technical Manual 7.1): every two
+    vertices of different routes within radius_deg of each other are at a crossing,
+    classed by classify_crossing from their elevations and structure flags.
+
+    Returns (topology, intersecting, elev_diff, counts): per vertex the class (NaN
+    where none), the other route and the height difference (ft); counts holds the
+    number of pairs of each class.  Where a vertex is near several other routes, the
+    last pair found is kept (one other route per vertex).
+
+    query_ball_point() runs in blocks rather than query_pairs(), which builds every
+    pair at once and runs out of memory on a large State (98.8 million vertices)."""
+    pts = np.c_[np.asarray(lon, float), np.asarray(lat, float)]
+    routes = np.asarray(routes); elevs = np.asarray(elev_ft, float); on_structure = np.asarray(on_structure, bool)
+    n = len(pts)
+    topology = np.full(n, np.nan, dtype=object)
+    intersecting = np.full(n, np.nan, dtype=object)
+    elev_diff = np.full(n, np.nan, dtype=float)
+    counts = {"Grade-Separated": 0, "At-Grade": 0, "Unknown Clearance": 0}
+    if n == 0:
+        return topology, intersecting, elev_diff, counts
+    tree = cKDTree(pts)
+    for start in range(0, n, chunk):
+        end = min(start + chunk, n)
+        neighbors_list = tree.query_ball_point(pts[start:end], r=radius_deg)
+        for local_idx, neighbors in enumerate(neighbors_list):
+            i = start + local_idx
+            for j in neighbors:
+                if j <= i:   # each pair once
+                    continue
+                r1, r2 = routes[i], routes[j]
+                if r1 == r2:
+                    continue
+                dz = abs(elevs[i] - elevs[j])
+                topo_type = classify_crossing(dz, on_structure[i] or on_structure[j])
+                counts[topo_type] += 1
+                topology[i] = topo_type
+                topology[j] = topo_type
+                intersecting[i] = r2
+                intersecting[j] = r1
+                elev_diff[i] = dz
+                elev_diff[j] = dz
+    return topology, intersecting, elev_diff, counts
+
+
+def road_height_at_crossing(station_ft: np.ndarray, z_ft: np.ndarray, at_ft: float,
+                            approach_ft: Tuple[float, float] = CROSSING_APPROACH_FT,
+                            min_points: int = CROSSING_APPROACH_MIN_POINTS) -> float:
+    """Height of a road where it crosses another, from the road's own elevations
+    along it (station_ft, z_ft; from lidar or a DEM, NaN where none).  On each side
+    a straight line is fitted to the elevations between approach_ft[0] and
+    approach_ft[1] from the crossing and carried to it; the result is the mean of
+    the two sides (one side where the other has fewer than min_points
+    elevations).  NaN where neither side has enough.  The fit is a Theil-Sen line,
+    so a few elevations of the other road (a deck reaching past the inner distance)
+    do not move it.  From lidar, use ground points only (class 2): a bridge deck
+    over the road is then a gap, not a height."""
+    s = np.asarray(station_ft, float); z = np.asarray(z_ft, float)
+    ok = np.isfinite(s) & np.isfinite(z)
+    s, z = s[ok], z[ok]
+    lo, hi = approach_ft
+    heights = []
+    for sign in (-1.0, 1.0):
+        d = sign * (s - at_ft)
+        sel = (d >= lo) & (d <= hi)
+        if sel.sum() < min_points:
+            continue
+        slope, intercept, _, _ = theilslopes(z[sel], s[sel])
+        heights.append(intercept + slope * at_ft)
+    return float(np.mean(heights)) if heights else float("nan")
+
 
 # -------------------------
 # KDTree helper for 4D macro assignment
