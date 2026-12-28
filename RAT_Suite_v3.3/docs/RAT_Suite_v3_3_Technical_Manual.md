@@ -2,7 +2,7 @@
 ## Technical Manual
 
 *Federal Highway Administration, Office of Highway Policy Information*
-*December 14, 2026*
+*December 28, 2026*
 
 ---
 
@@ -628,6 +628,17 @@ $$
 - **Plan and profile.** One route is processed in a single process.
 
 The worker processes of a run share the lidar cache used for bridge decks. A file one worker is downloading is waited for by the others, and requests to the lidar servers are spaced across all of them (Section 5.2.11).
+
+#### 2.7.1 The Vertex Table on Disk
+
+A State's vertex table can be larger than the computer's memory. California, with all functional systems, has about 196 million vertices; a run that held them all in memory stopped at the end of route processing for lack of memory. The alignment tool therefore keeps the vertex table in a work folder while it works on it, and never holds the whole table at once:
+
+1. **As the workers return them.** The State's routes are put into groups of whole routes, in `RouteId` order, of about `VTX_GROUP_ROWS` vertices each (default 4 million, estimated from the routes' miles and the point spacing). The vertices are held in memory until `VTX_SPILL_ROWS` (default 1 million) have arrived, and are then written to the work folder, each group's to its own file.
+2. **One group at a time.** Each group's files are read back in the order they were written, and the duplicate check (`RouteId`, `Milepost`) and the sort (`RouteId`, `Part`, `Milepost`) are done on the group. A route's vertices are all in one group, so the groups, one after another, are the same table as the whole State sorted at once.
+3. **Crossings, one latitude band at a time.** The State is cut into latitude bands of about `VTX_BAND_ROWS` vertices each (default 10 million, estimated from where the HPMS records lie). Each band holds its own vertices and the vertices of the bands on either side within the crossing search radius of its edges, so every pair of vertices within the radius of one of the band's own vertices is in the band (Section 7.1).
+4. **Outputs, one group at a time.** The vertex table, the structure span list and the vertices GeoPackage are written group by group, and the crossing points, the summary counts and the structure span report are gathered group by group. The dashboard's two vertex charts (IRI and roughness proxy; elevation profile) use every vertex up to `DASHBOARD_MAX_VERTICES` (default 5 million), and every *n*-th vertex beyond that.
+
+The outputs are the same as they would be from the whole table at once; only the dashboard's vertex charts are drawn from fewer points for a State with more than `DASHBOARD_MAX_VERTICES` vertices. The work folder is `align_vertex_work` in the DEM folder (`VTX_WORK_DIR` to put it elsewhere), with a subfolder for each run, which is removed when the run ends, whether or not it finished. It needs about 190 bytes for each vertex at its largest, plus about 50 bytes for each vertex during the crossing search: about 47 GB for California with all functional systems. It should be on a local drive, not one that is synchronized to the cloud.
 
 ---
 
@@ -1791,7 +1802,7 @@ RAT identifies where other roads cross the route and whether they cross at grade
 
 ### 7.1 Network Crossings in the Alignment Tool
 
-After all routes in a State are processed, the alignment tool collects every vertex from the vertex tables and builds a spatial index (a k-d tree) on their longitudes and latitudes. Any two vertices on different routes that lie within 0.000045 degree of each other (about 16 feet north-south, and somewhat less east-west) are taken to be at a crossing. With vertices about 5 feet apart, every crossing of two processed routes produces at least one such pair.
+After all routes in a State are processed, the alignment tool builds a spatial index (a k-d tree) on the longitudes and latitudes of the vertices, one latitude band of the State at a time (Section 2.7.1). Each band's vertices are searched in the order of the State's sorted vertex table, so the result is the same as a search over the whole State at once. Any two vertices on different routes that lie within 0.000045 degree of each other (about 16 feet north-south, and somewhat less east-west) are taken to be at a crossing. With vertices about 5 feet apart, every crossing of two processed routes produces at least one such pair.
 
 For each pair, the elevation difference is
 
@@ -1807,7 +1818,7 @@ from the two routes' smoothed elevations in feet (`Elev_Diff_Ft`). The crossing 
 
 The rule and the crossing search are in `core/rat_core.py` (`classify_crossing` and `map_network_crossings`, with the limits `CROSSING_AT_GRADE_FT`, `CROSSING_SEPARATED_FT` and `CROSSING_SEARCH_DEG`), so any script that classes a crossing uses the same limits.
 
-Each vertex at a crossing also records the other route (`Intersecting_Route`). The crossings GeoPackage and the crossing map keep one point for each pair of routes, with both routes' reference points and elevations where both routes' points were found. Where two routes cross more than once, only one of the crossings appears in these two outputs; all of them remain in the vertex table.
+Each vertex at a crossing also records the other route (`Intersecting_Route`); where a vertex is near points of several other routes, the last pair found in the order of the vertex table is kept. In a band search a pair is counted only in the band that holds its first vertex (the `count_mask` argument of `map_network_crossings`), so the counts of crossing pairs in the Run Log are the same as for the whole State. The crossings GeoPackage and the crossing map keep one point for each pair of routes, with both routes' reference points and elevations where both routes' points were found. Where two routes cross more than once, only one of the crossings appears in these two outputs; all of them remain in the vertex table.
 
 ### 7.2 Nearby Lines in the Plan and Profile Tool
 
@@ -2015,7 +2026,7 @@ In the alignment tool, the curve tables include a `geometry` column with each cu
 
 The vertex table has one row for every densified point (about every 5 feet): its route, part, reference point, distance along the route, smoothed position and elevation, raw position and DEM elevation, grade from the regression of Eq. 5.8, unwrapped heading, structure labels, the source of the elevation (`Elev_Source`: the DEM, a span line, a deck measured from lidar, a gap line or the clearance floor; Section 5.2.11), roughness proxy, available sight distance, the curve type and class at the point, and the grade and grade class of its segment. The alignment tool also gives the functional class, the State, the HPMS IRI of the section, and the crossing fields (Chapter 7). Distance along the route is in miles (`Dist_Mi`) in the alignment tool and in feet (`Dist_Ft`) in the plan and profile tool.
 
-The vertex table of a whole State is large. The **Vertices Spatial File** option writes it as a GeoPackage of points, 50,000 rows at a time to limit memory use.
+The vertex table of a whole State is large. The alignment tool writes it one group of routes at a time from its work folder (Section 2.7.1). The **Vertices Spatial File** option writes it as a GeoPackage of points, 50,000 rows at a time to limit memory use.
 
 ### 10.4 Section Scores
 
@@ -2387,6 +2398,11 @@ Table B-1 lists the parameters a user can change, with their defaults. "GUI" mea
 | `CHUNK_JOIN_TOLERANCE_FT` | 100 ft | GUI | Largest gap joined between records | 2.3.1 |
 | `MAX_CHUNK_SPLIT_MILES` | 25 mi | GUI | Longest chunk processed as one task | 2.7 |
 | `CHUNK_SPLIT_PADDING_FT` | 20,000 ft | GUI | Extra line on each side of a split piece | 2.7 |
+| `VTX_SPILL_ROWS` | 1,000,000 | Alignment tool | Vertices held in memory before they are written to the work folder | 2.7.1 |
+| `VTX_GROUP_ROWS` | 4,000,000 | Alignment tool | About this many vertices to a group of routes | 2.7.1 |
+| `VTX_BAND_ROWS` | 10,000,000 | Alignment tool | About this many vertices to a latitude band in the crossing search | 2.7.1 |
+| `DASHBOARD_MAX_VERTICES` | 5,000,000 | Alignment tool | Most vertices drawn in the dashboard's vertex charts | 2.7.1 |
+| `VTX_WORK_DIR` | `align_vertex_work` in the DEM folder | Alignment tool | Work folder for the vertex table | 2.7.1 |
 | `LOG_FSYSTEM_DETAIL` | False | Core | List each chunk's functional class (for the default reference speed) in the Run Log | 3.5.1 |
 | `COUNTY_FIPS` | Blank | GUI, 4D tool | County processed (three-digit code); blank for the whole State | 2.2.1 |
 | `OWNERSHIP_FILTER` | All owners | GUI, 4D tool | HPMS Ownership codes processed; empty for every record | 2.2.1 |
