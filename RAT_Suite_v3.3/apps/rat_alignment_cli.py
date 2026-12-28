@@ -29,8 +29,14 @@ grades and vertices within its own milepost range, so no two pieces report
 the same output. Elevations come from the USGS 3DEP 1 m DEM, cached in
 align_1m_cache under the DEM directory.
 
+The vertex table is kept on disk while the run works on it (VertexStore),
+so the size of a State's table is not limited by memory: the workers'
+vertices are written to a work folder as they arrive, the duplicate check,
+the sort and every output written from the table go one group of routes at
+a time, and the network crossings are found one latitude band at a time.
+
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, December 14, 2026
+VERSION: 3.3, December 28, 2026
 """
 import os
 import glob
@@ -40,10 +46,14 @@ import json
 import time
 import logging
 import argparse
+import math
+import pickle
+import shutil
 from datetime import datetime
 import numpy as np
 import pandas as pd
 import geopandas as gpd
+import shapely
 import fiona
 import fiona.crs
 from shapely.geometry import LineString
@@ -106,6 +116,7 @@ from core.rat_core import (
     STRUCTURE_KIND_LABELS,
     STRUCTURE_RECORD_LABELS,
     map_network_crossings,
+    CROSSING_SEARCH_DEG,
 )
 from core.rat_lidar import ELEV_SOURCE_LABELS
 from core.rat_param_summary import build_run_param_summary, render_param_panel_html
@@ -254,6 +265,299 @@ ALL_FIPS = [
     "34", "35", "36", "37", "38", "39", "40", "41", "42", "44",
     "45", "46", "47", "48", "49", "50", "51", "53", "54", "55", "56", "72"
 ]
+
+# ---------------------------------------------------------------------------
+# The vertex table on disk
+# ---------------------------------------------------------------------------
+# A State's vertex table can be larger than the computer's memory: California,
+# all functional systems, has 195.7 million vertices, and the run of December
+# 22, 2026 stopped for lack of memory when they were put together into one
+# table after 13 hours of route processing. The vertices are therefore kept in
+# a work folder while the run works on them, and the table is never held whole.
+# Each can be changed in run_params.json under the same name.
+VTX_SPILL_ROWS = 1_000_000          # vertices held in memory before they are written to the work folder
+VTX_GROUP_ROWS = 4_000_000          # about this many vertices to a group of routes (worked through one at a time)
+VTX_BAND_ROWS = 10_000_000          # about this many vertices to a latitude band (crossings found one band at a time)
+DASHBOARD_MAX_VERTICES = 5_000_000  # the dashboard's two vertex charts use at most this many (every n-th vertex beyond)
+VTX_WORK_DIR = ""                   # work folder; empty: align_vertex_work in the DEM folder, which should be a local drive
+
+TOPOLOGY_CLASSES = ("At-Grade", "Grade-Separated", "Unknown Clearance")
+
+
+def vertex_work_dir(dem_dir: str, params: dict, label: str, stamp: str, version: int) -> str:
+    """The run's own work folder for its vertex table (removed when the run ends)."""
+    base = params.get("VTX_WORK_DIR") or VTX_WORK_DIR or os.path.join(dem_dir, "align_vertex_work")
+    return os.path.join(base, f"{label}_{stamp}_v{version}")
+
+
+def _common_dtypes(heads: list) -> dict:
+    """The column types the vertex table would have as one table: pandas' own rule
+    for putting tables together, applied to one row of each group."""
+    heads = [h for h in heads if h is not None and len(h)]
+    if not heads:
+        return {}
+    return pd.concat(heads, ignore_index=True).dtypes.to_dict()
+
+
+class VertexStore:
+    """The vertex table of a State run, kept in a work folder.
+
+    Routes are put into groups of whole routes, in RouteId order, of about
+    VTX_GROUP_ROWS vertices each (estimated from the routes' miles). A route's
+    vertices are all in one group, so the duplicate check (RouteId, Milepost)
+    and the sort (RouteId, Part, Milepost) can be done one group at a time and
+    give the same table, group after group, as for the whole State at once.
+
+    Vertex tables are added as the workers return them and written out
+    (pickle files) every VTX_SPILL_ROWS vertices; the files of a group are read
+    back in the order written, which is the order the vertices arrived.
+    """
+
+    def __init__(self, work_dir: str, routes_sorted: list, route_miles: dict, params: dict):
+        self.dir = work_dir
+        os.makedirs(self.dir, exist_ok=True)
+        self.routes = list(routes_sorted)
+        self.code = {r: i for i, r in enumerate(self.routes)}
+        spacing_ft = float(params.get("DENSIFY_SPACING_FT", 5.0)) or 5.0
+        per_mile = 5280.0 / spacing_ft
+        group_rows = float(params.get("VTX_GROUP_ROWS", VTX_GROUP_ROWS))
+        self.spill_rows = int(params.get("VTX_SPILL_ROWS", VTX_SPILL_ROWS))
+        self.group_of = {}
+        g, acc = 0, 0.0
+        for r in self.routes:
+            est = float(route_miles.get(r, 0.0)) * per_mile
+            if acc > 0 and acc + est > group_rows:
+                g += 1; acc = 0.0
+            self.group_of[r] = g
+            acc += est
+        self.n_groups = g + 1 if self.routes else 0
+        self.parts = {k: [] for k in range(self.n_groups)}
+        self.buf, self.buf_rows, self.seq = {}, 0, 0
+        self.sorted_files = {}      # group -> its sorted table
+        self.n_rows = {}            # group -> vertices after the duplicate check
+        self.offset = {}            # group -> row of its first vertex in the State's table
+        self.dtypes = {}
+        self.total = 0
+
+    def add(self, vtx_dfs: list):
+        for d in vtx_dfs:
+            if d is None or d.empty:
+                continue
+            g = self.group_of.get(d["RouteId"].iloc[0])
+            if g is None:            # a route not among the work items (should not happen)
+                g = self.n_groups - 1
+            self.buf.setdefault(g, []).append(d)
+            self.buf_rows += len(d)
+        if self.buf_rows >= self.spill_rows:
+            self.flush()
+
+    def flush(self):
+        for g, frames in self.buf.items():
+            path = os.path.join(self.dir, f"group_{g:05d}_part_{self.seq:06d}.pkl")
+            pd.concat(frames, ignore_index=True).to_pickle(path)
+            self.parts[g].append(path)
+            self.seq += 1
+        self.buf, self.buf_rows = {}, 0
+
+    def size_gb(self) -> float:
+        n = 0
+        for f in glob.glob(os.path.join(self.dir, "*")):
+            try:
+                n += os.path.getsize(f)
+            except OSError:
+                pass
+        return n / 1e9
+
+    def sort_groups(self, band_edges: np.ndarray, band_reach: float):
+        """The duplicate check and the sort, one group of routes at a time; each
+        group's sorted table is written back, with the slim copy of its points
+        (row in the State's table, position, route, elevation, structure) that
+        the crossing search reads, by latitude band."""
+        self.flush()
+        part_missing = False
+        heads = []
+        slim = SlimBands(self.dir, band_edges, band_reach, self.spill_rows * 5)
+        for g in range(self.n_groups):
+            files = self.parts.get(g, [])
+            self.offset[g] = self.total
+            if not files:
+                self.n_rows[g] = 0
+                continue
+            d = pd.concat([pd.read_pickle(f) for f in files], ignore_index=True)
+            # Work items do not overlap (see process_chunk); the duplicate check is only a safeguard.
+            d.drop_duplicates(subset=["RouteId", "Milepost"], keep="first", inplace=True)
+            if "Part" not in d.columns:
+                d["Part"] = 0.0
+                part_missing = True
+            d.sort_values(by=["RouteId", "Part", "Milepost"], inplace=True)
+            d.reset_index(drop=True, inplace=True)
+            path = os.path.join(self.dir, f"group_{g:05d}_sorted.pkl")
+            d.to_pickle(path)
+            for f in files:
+                os.remove(f)
+            self.parts[g] = []
+            self.sorted_files[g] = path
+            self.n_rows[g] = len(d)
+            heads.append(d.head(1))
+            # A point is on a structure if a bridge/tunnel span was detected
+            # there or an HPMS/NBI record matches it (e.g. a bridge over it).
+            on_structure = np.zeros(len(d), dtype=bool)
+            if "Structure_Kind" in d.columns:
+                on_structure |= d["Structure_Kind"].to_numpy() != "None"
+            if "Structure_Record" in d.columns:
+                on_structure |= d["Structure_Record"].to_numpy() != "None"
+            slim.add(np.arange(self.total, self.total + len(d), dtype=np.int64),
+                     d["Lon"].to_numpy(float), d["Lat"].to_numpy(float),
+                     d["RouteId"].map(self.code).to_numpy(np.int64),
+                     d["Elev_Ft"].to_numpy(float), on_structure)
+            self.total += len(d)
+            del d
+        slim.flush()
+        if part_missing:
+            logging.warning("Part column missing from vertices - routes may have no detected curves. Adding default Part values.")
+        self.dtypes = _common_dtypes(heads)
+        return slim
+
+    def groups(self):
+        """Each group's sorted table, in order, with the row of its first vertex
+        in the State's table, in the column types of the whole table."""
+        for g in range(self.n_groups):
+            path = self.sorted_files.get(g)
+            if path is None:
+                continue
+            d = pd.read_pickle(path)
+            for c, t in self.dtypes.items():
+                if c in d.columns and d[c].dtype != t:
+                    d[c] = d[c].astype(t)
+            yield self.offset[g], d
+
+
+class SlimBands:
+    """The points of the vertex table in latitude bands, for the crossing search:
+    each band holds its own points and, as context, the points of the bands on
+    either side that lie within the crossing search radius of its edges, so every
+    pair within the radius of one of a band's own points is in that band."""
+
+    def __init__(self, work_dir: str, edges: np.ndarray, reach: float, flush_rows: int):
+        self.dir = work_dir
+        self.edges = np.asarray(edges, float)     # the inner edges (latitudes), increasing
+        self.reach = float(reach)
+        self.n = len(self.edges) + 1
+        self.flush_rows = flush_rows
+        self.buf, self.buf_rows, self.seq = {}, 0, 0
+        self.files = {b: [] for b in range(self.n)}
+
+    def add(self, gid, lon, lat, code, elev, on_structure):
+        band = np.searchsorted(self.edges, lat, side="right")
+        for b in np.unique(band):
+            sel = band == b
+            self._put(b, sel, True, gid, lon, lat, code, elev, on_structure)
+        if self.n > 1:
+            # the points beyond each edge, within the search radius of it
+            for k, e in enumerate(self.edges):
+                below, above = k, k + 1          # the bands on either side of edge k
+                self._put(below, (band == above) & (lat <= e + self.reach), False, gid, lon, lat, code, elev, on_structure)
+                self._put(above, (band == below) & (lat >= e - self.reach), False, gid, lon, lat, code, elev, on_structure)
+        if self.buf_rows >= self.flush_rows:
+            self.flush()
+
+    def _put(self, b, sel, own, gid, lon, lat, code, elev, on_structure):
+        if not sel.any():
+            return
+        self.buf.setdefault(int(b), []).append(dict(
+            gid=gid[sel], lon=lon[sel], lat=lat[sel], code=code[sel], elev=elev[sel],
+            on_structure=on_structure[sel], own=np.full(int(sel.sum()), own)))
+        self.buf_rows += int(sel.sum())
+
+    def flush(self):
+        for b, pieces in self.buf.items():
+            path = os.path.join(self.dir, f"band_{b:04d}_part_{self.seq:06d}.pkl")
+            with open(path, "wb") as f:
+                pickle.dump({k: np.concatenate([p[k] for p in pieces]) for k in pieces[0]}, f, protocol=pickle.HIGHEST_PROTOCOL)
+            self.files[b].append(path)
+            self.seq += 1
+        self.buf, self.buf_rows = {}, 0
+
+    def band(self, b):
+        files = self.files.get(b, [])
+        if not files:
+            return None
+        pieces = []
+        for path in files:
+            with open(path, "rb") as f:
+                pieces.append(pickle.load(f))
+        out = {k: np.concatenate([p[k] for p in pieces]) for k in pieces[0]}
+        order = np.argsort(out["gid"], kind="stable")     # the band's points in the order of the State's table
+        return {k: v[order] for k, v in out.items()}
+
+    def remove(self, b):
+        for path in self.files.get(b, []):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self.files[b] = []
+
+
+def latitude_band_edges(df: pd.DataFrame, params: dict) -> np.ndarray:
+    """Latitudes that cut the State into bands of about VTX_BAND_ROWS vertices
+    each, estimated from where its HPMS records lie and their miles."""
+    band_rows = float(params.get("VTX_BAND_ROWS", VTX_BAND_ROWS))
+    spacing_ft = float(params.get("DENSIFY_SPACING_FT", 5.0)) or 5.0
+    geoms = np.asarray(df["geom_obj"].values, dtype=object)
+    lat = shapely.get_y(shapely.centroid(geoms))
+    if "Start_MP" in df.columns and "End_MP" in df.columns:
+        miles = (pd.to_numeric(df["End_MP"], errors="coerce") - pd.to_numeric(df["Start_MP"], errors="coerce")).abs().to_numpy(float)
+    else:
+        miles = shapely.length(geoms) * 69.0     # degrees to miles, roughly
+    ok = np.isfinite(lat) & np.isfinite(miles)
+    lat, miles = lat[ok], miles[ok]
+    total = float(miles.sum()) * 5280.0 / spacing_ft
+    k = int(math.ceil(total / band_rows)) if total > 0 else 1
+    if k <= 1 or len(lat) == 0:
+        return np.array([], dtype=float)
+    order = np.argsort(lat)
+    cw = np.cumsum(miles[order])
+    edges = lat[order][np.clip(np.searchsorted(cw, cw[-1] * np.arange(1, k) / k), 0, len(lat) - 1)]
+    kept = []
+    for e in np.unique(edges):           # bands at least 0.01 degree tall
+        if not kept or e - kept[-1] >= 0.01:
+            kept.append(float(e))
+    return np.array(kept, dtype=float)
+
+
+def map_crossings_by_band(slim: SlimBands, n_total: int, state_fips: str):
+    """The network crossings (core.rat_core.map_network_crossings), one latitude
+    band at a time. Each band's points are in the order of the State's table, so
+    where a vertex is near several other routes the pair kept is the one the
+    search over the whole table would keep. Returns the crossing vertices (row in
+    the State's table, class, the other route's code, height difference), sorted
+    by row, and the number of pairs of each class."""
+    counts = {c: 0 for c in TOPOLOGY_CLASSES}
+    out_gid, out_cls, out_other, out_dz = [], [], [], []
+    for b in range(slim.n):
+        p = slim.band(b)
+        if p is None:
+            continue
+        topology, intersecting, elev_diff, c = map_network_crossings(
+            p["lon"], p["lat"], p["code"], p["elev"], p["on_structure"], count_mask=p["own"])
+        for k in counts:
+            counts[k] += c.get(k, 0)
+        hit = p["own"] & pd.notna(topology)
+        if hit.any():
+            out_gid.append(p["gid"][hit])
+            out_cls.append(np.array([TOPOLOGY_CLASSES.index(t) for t in topology[hit]], dtype=np.int8))
+            out_other.append(np.asarray(intersecting[hit], dtype=np.int64))
+            out_dz.append(np.asarray(elev_diff[hit], dtype=float))
+        slim.remove(b)
+        if slim.n > 1:
+            logging.info(f"[{state_fips}]   crossings: latitude band {b + 1} of {slim.n} done ({int(p['own'].sum()):,} vertices)")
+    if out_gid:
+        gid = np.concatenate(out_gid); order = np.argsort(gid)
+        return (gid[order], np.concatenate(out_cls)[order], np.concatenate(out_other)[order],
+                np.concatenate(out_dz)[order]), counts
+    return (np.array([], np.int64), np.array([], np.int8), np.array([], np.int64), np.array([], float)), counts
+
 
 # ---------------------------------------------------------------------------
 # Multiprocessing Worker Function
@@ -1354,10 +1658,85 @@ or sections where the smoother significantly modified the input geometry.</p>
         f.write(html)
     logging.info(f"Saved Dashboard to: {out_html}")
 
+def _fiona_type(dtype):
+    """Map a numpy/pandas dtype to a fiona field type string."""
+    if pd.api.types.is_integer_dtype(dtype):
+        return "int"
+    if pd.api.types.is_float_dtype(dtype):
+        return "float"
+    return "str"
+
+
+class VerticesGpkgWriter:
+    """The vertices GeoPackage written one group of the vertex table at a time
+    (VertexStore), 50,000 rows at a time within each, as export_vertices_gpkg_batched
+    does for a whole table. dtypes: the column types of the whole table, so the
+    fields are the same as for a table written at once."""
+
+    def __init__(self, out_path: str, dtypes: dict, batch_size: int = 50_000):
+        self.out_path, self.batch_size = out_path, batch_size
+        self.prop_cols = [c for c in dtypes if c not in ("Lon", "Lat")]
+        self.schema = {"geometry": "Point",
+                       "properties": {col: _fiona_type(dtypes[col]) for col in self.prop_cols}}
+        self.n_written = 0
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*removed in version 2.0.*")
+            crs = fiona.crs.CRS.from_epsg(4326)
+        # Retries if OneDrive, antivirus or an indexer briefly locks the file
+        # (as write_gdf_with_retry does in rat_core.py).
+        max_attempts = 5
+        for attempt in range(max_attempts):
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message=".*removed in version 2.0.*")
+                    self.dst = fiona.open(out_path, mode="w", driver="GPKG", schema=self.schema, crs=crs)
+                break
+            except (PermissionError, OSError) as e:
+                if attempt == max_attempts - 1:
+                    raise
+                logging.warning(f"Could not write {out_path} (attempt {attempt + 1}/{max_attempts}): {e}. Retrying in 3s...")
+                time.sleep(3)
+        logging.info(f"Writing vertices to GPKG in batches of {batch_size:,}: {out_path}")
+
+    def write(self, df_vtx: pd.DataFrame):
+        n_total = len(df_vtx)
+        for start in range(0, n_total, self.batch_size):
+            end = min(start + self.batch_size, n_total)
+            batch = df_vtx.iloc[start:end]
+            lons = batch["Lon"].to_numpy(); lats = batch["Lat"].to_numpy()
+            prop_arrays = {col: batch[col].to_numpy() for col in self.prop_cols}
+            records = []
+            for i in range(len(batch)):
+                geom = {"type": "Point", "coordinates": (float(lons[i]), float(lats[i]))}
+                props = {}
+                for col in self.prop_cols:
+                    val = prop_arrays[col][i]
+                    if val is None or (isinstance(val, float) and np.isnan(val)):
+                        props[col] = None
+                    elif self.schema["properties"][col] == "int":
+                        props[col] = int(val)
+                    elif self.schema["properties"][col] == "float":
+                        props[col] = float(val)
+                    else:
+                        props[col] = str(val) if val is not None else None
+                records.append({"geometry": geom, "properties": props})
+            self.dst.writerecords(records)
+            before = self.n_written
+            self.n_written += (end - start)
+            if self.n_written // 500_000 > before // 500_000:
+                logging.info(f"  ...wrote {self.n_written:,} vertices")
+
+    def close(self):
+        self.dst.close()
+        logging.info(f"Saved Vertices GPKG ({self.n_written:,} vertices) to: {self.out_path}")
+
+
 def export_vertices_gpkg_batched(df_vtx: pd.DataFrame, out_path: str, batch_size: int = 50_000) -> None:
     """
     Write the vertices DataFrame to a GPKG file in row batches without ever
-    building a full GeoDataFrame from the entire table.
+    building a full GeoDataFrame from the entire table. (The alignment run
+    itself writes its vertices GeoPackage with VerticesGpkgWriter, one group
+    of its vertex table at a time.)
 
     The normal geopandas path (gpd.GeoDataFrame -> .to_file) internally
     consolidates every numeric column into one contiguous array before
@@ -1390,14 +1769,6 @@ def export_vertices_gpkg_batched(df_vtx: pd.DataFrame, out_path: str, batch_size
     # Every column except Lon/Lat gets included as a property;
     # Lon and Lat are captured in the geometry instead.
     prop_cols = [c for c in df_vtx.columns if c not in ("Lon", "Lat")]
-
-    def _fiona_type(dtype):
-        """Map a numpy/pandas dtype to a fiona field type string."""
-        if pd.api.types.is_integer_dtype(dtype):
-            return "int"
-        if pd.api.types.is_float_dtype(dtype):
-            return "float"
-        return "str"
 
     schema = {
         "geometry": "Point",
@@ -1558,6 +1929,10 @@ def run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_params
     try:
         _run_state_alignment(state_fips, out_dir, dem_dir, user_params, local_df, stamp, version)
     finally:
+        # the run's vertex work folder (see VertexStore), finished or not
+        work = vertex_work_dir(dem_dir, user_params, label, stamp, version)
+        if os.path.isdir(work):
+            shutil.rmtree(work, ignore_errors=True)
         others = [f for f in glob.glob(os.path.join(state_out_dir, f"alignment_*_{label}_{stamp}_v{version}.*"))
                   if os.path.abspath(f) != os.path.abspath(claimed)]
         if others and os.path.exists(claimed) and os.path.getsize(claimed) == 0:
@@ -1734,7 +2109,18 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
     log_fsystem_summary(n_mixed, n_routes)
     logging.info(f"Network partitioned into {len(work_items):,} chunk-based parallel tasks.")
 
-    all_h, all_v, all_g, all_health, all_vtx = [], [], [], [], []
+    all_h, all_v, all_g, all_health = [], [], [], []
+    # The vertices go to a work folder as they arrive (VertexStore), in groups of
+    # whole routes, so the State's vertex table is never held in memory at once.
+    if has_mp_cols:
+        route_miles = (pd.to_numeric(df["End_MP"], errors="coerce") - pd.to_numeric(df["Start_MP"], errors="coerce")) \
+            .abs().groupby(df["RouteId"]).sum().to_dict()
+    else:
+        route_miles = (df["geom_obj"].apply(lambda g: g.length if g is not None else 0.0) * 69.0).groupby(df["RouteId"]).sum().to_dict()
+    work_dir = vertex_work_dir(dem_dir, user_params, label, stamp, version)
+    store = VertexStore(work_dir, sorted({w[0] for w in work_items}), route_miles, params)
+    logging.info(f"Vertices are kept in {work_dir} while the run works on them "
+                 f"({store.n_groups:,} group(s) of routes); the folder is removed when the run ends.")
     max_workers = user_params.get("MAX_WORKERS", max(1, os.cpu_count() - 2))
 
     from core.rat_core import GridProgressWindow
@@ -1767,7 +2153,7 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
             try:
                 h, v, g, health, vtx_dfs = fut.result()
                 all_h.extend(h); all_v.extend(v); all_g.extend(g); all_health.extend(health)
-                all_vtx.extend(vtx_dfs)
+                store.add(vtx_dfs)
             except DemCacheUnavailable:
                 raise
             except Exception as e:
@@ -1781,16 +2167,17 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
     df_v = pd.DataFrame(all_v)
     df_g = pd.DataFrame(all_g)
     df_health = pd.DataFrame(all_health)
-    df_vtx = pd.concat(all_vtx, ignore_index=True) if all_vtx else pd.DataFrame()
 
-    # Results arrive in any order, so they are sorted. Work items do not
-    # overlap (see process_chunk); drop_duplicates is only a safeguard.
-    if not df_vtx.empty:
-        df_vtx.drop_duplicates(subset=["RouteId", "Milepost"], keep="first", inplace=True)
-        if "Part" not in df_vtx.columns:
-            df_vtx["Part"] = 0.0
-            logging.warning("Part column missing from vertices - routes may have no detected curves. Adding default Part values.")
-        df_vtx.sort_values(by=["RouteId", "Part", "Milepost"], inplace=True)
+    # Results arrive in any order, so they are sorted. The vertices are sorted
+    # one group of routes at a time (VertexStore.sort_groups); work items do not
+    # overlap (see process_chunk), so their duplicate check is only a safeguard.
+    band_edges = latitude_band_edges(df, params)
+    slim = store.sort_groups(band_edges, CROSSING_SEARCH_DEG * (1.0 + 1e-6) + 1e-12)
+    n_vtx = store.total
+    has_vtx = n_vtx > 0
+    if has_vtx:
+        logging.info(f"[{state_fips}] {n_vtx:,} vertices sorted in {store.n_groups:,} group(s) of routes "
+                     f"({store.size_gb():.1f} GB in the work folder).")
 
     if not df_h.empty:
         df_h.drop_duplicates(subset=["RouteId", "Calibrated_Start_MP", "Calibrated_End_MP"], keep="first", inplace=True)
@@ -1808,48 +2195,125 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
     # ==================================================================
     # INTERCHANGE TOPOLOGY MAPPER (Network-Level KDTree)
     # ==================================================================
-    if not df_vtx.empty and "Lon" in df_vtx.columns:
-        logging.info(f"[{state_fips}] Building KDTree to map interchange topology for {len(df_vtx):,} vertices...")
-
-        # A point is on a structure if a bridge/tunnel span was detected
-        # there or an HPMS/NBI record matches it (e.g. a bridge over it).
-        on_structure = np.zeros(len(df_vtx), dtype=bool)
-        if "Structure_Kind" in df_vtx.columns:
-            on_structure |= df_vtx["Structure_Kind"].to_numpy() != "None"
-        if "Structure_Record" in df_vtx.columns:
-            on_structure |= df_vtx["Structure_Record"].to_numpy() != "None"
-
-        # The crossings and their classes (core.rat_core.map_network_crossings,
-        # shared, so every script that classes a crossing decides it the same way).
-        topology, intersecting, elev_diff, topo_counts = map_network_crossings(
-            df_vtx["Lon"].to_numpy(), df_vtx["Lat"].to_numpy(), df_vtx["RouteId"].to_numpy(),
-            df_vtx["Elev_Ft"].to_numpy(), on_structure)
-        interchange_count = topo_counts["Grade-Separated"]
-        at_grade_count = topo_counts["At-Grade"]
-        unknown_count = topo_counts["Unknown Clearance"]
-
-        df_vtx["Topology_Node"] = topology
-        df_vtx["Intersecting_Route"] = intersecting
-        df_vtx["Elev_Diff_Ft"] = elev_diff
+    # One latitude band at a time (map_crossings_by_band), each with the points
+    # just beyond its edges; the same crossings as a search over the whole table.
+    crossings = None
+    if has_vtx:
+        logging.info(f"[{state_fips}] Building KDTree to map interchange topology for {n_vtx:,} vertices"
+                     + (f", in {slim.n} latitude bands" if slim.n > 1 else "") + "...")
+        crossings, topo_counts = map_crossings_by_band(slim, n_vtx, state_fips)
         logging.info(
-            f"[{state_fips}] Topology mapped: {interchange_count} grade-separated nodes, "
-            f"{at_grade_count} at-grade nodes, {unknown_count} unknown-clearance nodes."
+            f"[{state_fips}] Topology mapped: {topo_counts['Grade-Separated']} grade-separated nodes, "
+            f"{topo_counts['At-Grade']} at-grade nodes, {topo_counts['Unknown Clearance']} unknown-clearance nodes."
         )
 
-    # Vertices CSV
-    if params.get("OUT_CSV", True) and not df_vtx.empty:
-        df_vtx.to_csv(vtx_csv, index=False)
-        logging.info(f"Saved Vertices CSV to: {vtx_csv}")
-
-    # Optional structure span list (CSV only for statewide runs; the PDF
-    # version is produced by plan/profile runs).
-    if params.get("OUT_STRUCTURE_REPORT", False) and not df_vtx.empty:
+    # ==================================================================
+    # Outputs written from the vertex table, one group of routes at a time
+    # ==================================================================
+    want_vtx_csv = params.get("OUT_CSV", True) and has_vtx
+    want_spans = params.get("OUT_STRUCTURE_REPORT", False) and has_vtx
+    want_vtx_gpkg = params.get("OUT_VTX_SPATIAL", False) and has_vtx
+    dtypes_out = dict(store.dtypes)
+    if has_vtx:
+        dtypes_out.update(Topology_Node=np.dtype(object), Intersecting_Route=np.dtype(object), Elev_Diff_Ft=np.dtype(float))
+    gpkg_writer = None
+    if want_vtx_gpkg and "Lon" in dtypes_out and "Lat" in dtypes_out:
+        # Vertices GPKG (OUT_VTX_SPATIAL), written 50,000 rows at a time with fiona.
         try:
-            spans_df = build_structure_span_table(df_vtx)
-            spans_df.to_csv(spans_csv, index=False)
-            logging.info(f"Saved structure span list ({len(spans_df):,} span(s)) to: {spans_csv}")
+            gpkg_writer = VerticesGpkgWriter(
+                os.path.join(state_out_dir, f"alignment_vertices_{label}_{stamp}_v{version}.gpkg"), dtypes_out)
         except Exception as e:
-            logging.warning(f"Could not build structure span list: {e}")
+            logging.error(f"Could not start the vertices GPKG: {e}")
+    span_tables, crossing_rows, dash_rows = [], [], []
+    point_counts = {c: 0 for c in TOPOLOGY_CLASSES}
+    blind_pts = 0
+    span_counts = {}
+    prev_kind, prev_tier = None, None
+    dash_cols = [c for c in ("Milepost", "IRI_Reported", "Micro_Jitter_Inches", "Elev_Raw_Ft", "Elev_Ft") if c in dtypes_out]
+    dash_step = max(1, int(math.ceil(n_vtx / float(params.get("DASHBOARD_MAX_VERTICES", DASHBOARD_MAX_VERTICES))))) if has_vtx else 1
+    if dash_step > 1:
+        logging.info(f"[{state_fips}] The dashboard's vertex charts use every {dash_step:,}th vertex "
+                     f"({n_vtx:,} vertices; DASHBOARD_MAX_VERTICES {int(params.get('DASHBOARD_MAX_VERTICES', DASHBOARD_MAX_VERTICES)):,}).")
+    first_csv = True
+    for offset, part in store.groups():
+        n = len(part)
+        # the crossings found for this group's vertices
+        topology = np.full(n, np.nan, dtype=object)
+        intersecting = np.full(n, np.nan, dtype=object)
+        elev_diff = np.full(n, np.nan, dtype=float)
+        if crossings is not None and len(crossings[0]):
+            lo, hi = np.searchsorted(crossings[0], [offset, offset + n])
+            if hi > lo:
+                rows = crossings[0][lo:hi] - offset
+                topology[rows] = np.array(TOPOLOGY_CLASSES, dtype=object)[crossings[1][lo:hi]]
+                intersecting[rows] = np.array(store.routes, dtype=object)[crossings[2][lo:hi]]
+                elev_diff[rows] = crossings[3][lo:hi]
+        part["Topology_Node"] = topology
+        part["Intersecting_Route"] = intersecting
+        part["Elev_Diff_Ft"] = elev_diff
+
+        # Vertices CSV
+        if want_vtx_csv:
+            part.to_csv(vtx_csv, index=False, mode="w" if first_csv else "a", header=first_csv)
+            first_csv = False
+        # Optional structure span list (CSV only for statewide runs; the PDF
+        # version is produced by plan/profile runs). Spans end at a route's end,
+        # and a route is all in one group.
+        if want_spans:
+            try:
+                span_tables.append(build_structure_span_table(part))
+            except Exception as e:
+                logging.warning(f"Could not build structure span list: {e}")
+                want_spans = False
+                span_tables = None
+        if gpkg_writer is not None:
+            try:
+                gpkg_writer.write(part)
+            except Exception as e:
+                logging.error(f"Vertices GPKG not finished: {e}")
+                try:
+                    gpkg_writer.dst.close()
+                except Exception:
+                    pass
+                gpkg_writer = None
+        # The crossing points for the crossings GPKG and map: one point per pair
+        # of routes, the first in the table (a route is all in one group).
+        on_cross = part["Topology_Node"].isin(list(TOPOLOGY_CLASSES))
+        if on_cross.any():
+            vc = part.loc[on_cross, "Topology_Node"].value_counts()
+            for k in point_counts:
+                point_counts[k] += int(vc.get(k, 0))
+            cols = [c for c in ("Topology_Node", "RouteId", "Intersecting_Route", "Milepost", "Lon", "Lat", "Elev_Ft", "Elev_Diff_Ft") if c in part.columns]
+            crossing_rows.append(part.loc[on_cross, cols].drop_duplicates(subset=["RouteId", "Intersecting_Route"]))
+        if "Available_Sight_Dist_Ft" in part.columns:
+            blind_pts += int(sight_warning_mask(part, SIGHT_WARNING_FT).sum())
+        # Structure span report (spans counted as in the whole table: a span
+        # continues across a group boundary only where the kind and tier do)
+        if "Structure_Kind" in part.columns:
+            kinds = part["Structure_Kind"].to_numpy()
+            tiers = part["Structure_Tier"].to_numpy()
+            first_new = True if prev_kind is None else (kinds[0] != prev_kind or tiers[0] != prev_tier)
+            new_span = np.r_[first_new, (kinds[1:] != kinds[:-1]) | (tiers[1:] != tiers[:-1])] if n else np.array([], bool)
+            for i in np.flatnonzero((kinds != "None") & new_span):
+                key = f"{kinds[i]} ({tiers[i]})"
+                span_counts[key] = span_counts.get(key, 0) + 1
+            if n:
+                prev_kind, prev_tier = kinds[-1], tiers[-1]
+        if dash_cols:
+            take = ((offset + np.arange(n)) % dash_step) == 0
+            dash_rows.append(part.loc[take, dash_cols])
+        del part
+
+    if want_vtx_csv:
+        logging.info(f"Saved Vertices CSV ({n_vtx:,} vertices) to: {vtx_csv}")
+    if want_spans and span_tables is not None:
+        spans_df = pd.concat(span_tables, ignore_index=True) if span_tables else build_structure_span_table(pd.DataFrame())
+        spans_df.to_csv(spans_csv, index=False)
+        logging.info(f"Saved structure span list ({len(spans_df):,} span(s)) to: {spans_csv}")
+    if gpkg_writer is not None:
+        gpkg_writer.close()
+    df_cross = pd.concat(crossing_rows, ignore_index=True) if crossing_rows else pd.DataFrame()
+    df_dash = pd.concat(dash_rows, ignore_index=True) if dash_rows else pd.DataFrame()
 
     if params.get("OUT_CSV", True):
         score_cols = ["RouteId", "FSystem", "Start_MP", "End_MP"]
@@ -1873,35 +2337,21 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
     export_geo(df_v, os.path.join(state_out_dir, f"alignment_vertical_{label}_{stamp}_v{version}"), params)
     export_geo(df_g, os.path.join(state_out_dir, f"alignment_grades_{label}_{stamp}_v{version}"), params)
 
-    # Vertices GPKG (OUT_VTX_SPATIAL), written 50,000 rows at a time with
-    # fiona. Writing it through geopandas runs out of memory on large
-    # states (141 million rows for Nebraska, all functional systems).
-    if params.get("OUT_VTX_SPATIAL", False) and not df_vtx.empty \
-            and "Lon" in df_vtx.columns and "Lat" in df_vtx.columns:
-        vtx_gpkg_path = os.path.join(
-            state_out_dir, f"alignment_vertices_{label}_{stamp}_v{version}.gpkg"
-        )
-        export_vertices_gpkg_batched(df_vtx, vtx_gpkg_path)
-
-    # Intersections GPKG
-    if params.get("OUT_GPKG", True) and not df_vtx.empty and 'Topology_Node' in df_vtx.columns:
+    # Intersections GPKG (the crossing points, one per pair of routes)
+    if params.get("OUT_GPKG", True) and not df_cross.empty:
         intersections_gpkg_path = os.path.join(
             state_out_dir, f"alignment_intersections_{label}_{stamp}_v{version}.gpkg"
         )
-        export_intersections_gpkg(df_vtx, intersections_gpkg_path)
+        export_intersections_gpkg(df_cross, intersections_gpkg_path)
 
     if params.get("OUT_HTML_MAP", True) and not df_h.empty:
-        generate_html_map(df_h, df_v, df_g, df_vtx, os.path.join(state_out_dir, f"alignment_map_{label}_{stamp}_v{version}.html"), params)
+        generate_html_map(df_h, df_v, df_g, df_cross, os.path.join(state_out_dir, f"alignment_map_{label}_{stamp}_v{version}.html"), params)
     if params.get("OUT_DASHBOARD", True) and not df_h.empty:
-        generate_dashboard(df_h, df_v, df_g, df_health, os.path.join(state_out_dir, f"alignment_dashboard_{label}_{stamp}_v{version}.html"), state_out_dir, state_fips=state_fips, df_vtx=df_vtx, params=params)
+        generate_dashboard(df_h, df_v, df_g, df_health, os.path.join(state_out_dir, f"alignment_dashboard_{label}_{stamp}_v{version}.html"), state_out_dir, state_fips=state_fips, df_vtx=df_dash, params=params)
 
-    # Structure span report
-    if not df_vtx.empty and "Structure_Kind" in df_vtx.columns:
-        kinds = df_vtx["Structure_Kind"].to_numpy()
-        tiers = df_vtx["Structure_Tier"].to_numpy()
-        new_span = np.r_[True, (kinds[1:] != kinds[:-1]) | (tiers[1:] != tiers[:-1])]
-        span_starts = np.flatnonzero((kinds != "None") & new_span)
-        span_counts = pd.Series([f"{kinds[i]} ({tiers[i]})" for i in span_starts]).value_counts()
+    # Structure span report (counted group by group above)
+    if has_vtx and "Structure_Kind" in dtypes_out:
+        span_counts = pd.Series(span_counts, dtype=int).sort_values(ascending=False, kind="stable")
         logging.info("========================================")
         logging.info("=== STRUCTURE SPAN REPORT ===")
         logging.info("========================================")
@@ -1924,19 +2374,17 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
     logging.info("=== SUMMARY ===")
     logging.info("========================================")
 
-    if not df_vtx.empty and 'Topology_Node' in df_vtx.columns:
-        topo_counts = df_vtx['Topology_Node'].value_counts()
-        grade_sep = topo_counts.get('Grade-Separated', 0)
-        at_grade = topo_counts.get('At-Grade', 0)
-        unknown = topo_counts.get('Unknown Clearance', 0)
+    if has_vtx:
+        grade_sep = point_counts['Grade-Separated']
+        at_grade = point_counts['At-Grade']
+        unknown = point_counts['Unknown Clearance']
         logging.info(
             f"Network Topology: {grade_sep:,} Grade-Separated points, {at_grade:,} At-Grade points, "
             f"{unknown:,} Unknown Clearance points (needs review)."
         )
 
-    if not df_vtx.empty and 'Available_Sight_Dist_Ft' in df_vtx.columns:
-        total_pts = len(df_vtx)
-        blind_pts = int(sight_warning_mask(df_vtx, SIGHT_WARNING_FT).sum())
+    if has_vtx and 'Available_Sight_Dist_Ft' in dtypes_out:
+        total_pts = n_vtx
         pct_blind = (blind_pts / total_pts * 100) if total_pts > 0 else 0
         logging.info(f"Safety Profile:   {pct_blind:.1f}% of the network has an Available Sight Distance "
                      f"under {SIGHT_WARNING_FT:.0f} ft.")
