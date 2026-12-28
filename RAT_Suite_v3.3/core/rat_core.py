@@ -25,7 +25,7 @@ calculus-based curvature analysis (kappa), and KDTree spatial indexing for
 4D geometry generation.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, December 14, 2026
+VERSION: 3.3, December 28, 2026
 """
 from typing import Dict, List, Tuple, Optional
 import math
@@ -5622,7 +5622,8 @@ def classify_crossing(elev_diff_ft: float, on_structure: bool = False) -> str:
 
 def map_network_crossings(lon: np.ndarray, lat: np.ndarray, routes: np.ndarray,
                           elev_ft: np.ndarray, on_structure: np.ndarray,
-                          radius_deg: float = CROSSING_SEARCH_DEG, chunk: int = 10_000):
+                          radius_deg: float = CROSSING_SEARCH_DEG, chunk: int = 10_000,
+                          count_mask: np.ndarray = None):
     """The alignment tool's network crossings (Technical Manual 7.1): every two
     vertices of different routes within radius_deg of each other are at a crossing,
     classed by classify_crossing from their elevations and structure flags.
@@ -5633,10 +5634,17 @@ def map_network_crossings(lon: np.ndarray, lat: np.ndarray, routes: np.ndarray,
     last pair found is kept (one other route per vertex).
 
     query_ball_point() runs in blocks rather than query_pairs(), which builds every
-    pair at once and runs out of memory on a large State (98.8 million vertices)."""
+    pair at once and runs out of memory on a large State (98.8 million vertices).
+
+    count_mask (optional, one flag per vertex): a pair is counted only where the
+    first of its two vertices (in the order given) is flagged.  The alignment tool
+    maps a large State one latitude band at a time, each band with the vertices
+    just beyond its edges, and counts a pair only in the band that holds its first
+    vertex, so no pair is counted twice (December 28, 2026)."""
     pts = np.c_[np.asarray(lon, float), np.asarray(lat, float)]
     routes = np.asarray(routes); elevs = np.asarray(elev_ft, float); on_structure = np.asarray(on_structure, bool)
     n = len(pts)
+    counted = np.ones(n, dtype=bool) if count_mask is None else np.asarray(count_mask, bool)
     topology = np.full(n, np.nan, dtype=object)
     intersecting = np.full(n, np.nan, dtype=object)
     elev_diff = np.full(n, np.nan, dtype=float)
@@ -5657,7 +5665,8 @@ def map_network_crossings(lon: np.ndarray, lat: np.ndarray, routes: np.ndarray,
                     continue
                 dz = abs(elevs[i] - elevs[j])
                 topo_type = classify_crossing(dz, on_structure[i] or on_structure[j])
-                counts[topo_type] += 1
+                if counted[i]:
+                    counts[topo_type] += 1
                 topology[i] = topo_type
                 topology[j] = topo_type
                 intersecting[i] = r2
