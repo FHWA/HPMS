@@ -23,7 +23,9 @@ missing columns, invalid distances, missing WKT_ZM values, and flags abnormal
 elevation data (like un-interpolated NaNs) before final production delivery.
 
 Checks by file:
-  horizontal / vertical  required columns, positive lengths, valid classes
+  horizontal / vertical  required columns, positive lengths, valid classes,
+                         no two curves covering the same reference points in a
+                         chunk (RouteId + Part)
   grades                 valid classes, lengths, no gaps or overlaps in a chunk
   4D enriched            WKT_ZM present and parseable, no all-zero Z or M rows,
                          CURVES_A-F and GRADES_A-F summing to the section length
@@ -38,7 +40,7 @@ Run by the Unified GUI after an alignment run, or from the command line with
 the file arguments below. Writes qa_validation_report.txt beside the files.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, December 1, 2026
+VERSION: 3.3, December 30, 2026
 """
 import os
 import re
@@ -61,7 +63,9 @@ class Tee(object):
 # Share of the alignment's HPMS records that may be missing from the 4D
 # output before the check fails (records with no elevations are left out).
 MAX_4D_MISSING_PCT = 5.0
-MAX_LISTED_ROWS = 10           # rows listed under the CURVES/GRADES A-F sum warning
+MAX_LISTED_ROWS = 10           # rows listed under the CURVES/GRADES A-F sum and curve overlap warnings
+# Curves in a chunk that overlap by more than this (ft) are listed.
+CURVE_OVERLAP_TOL_FT = 0.1
 
 REQUIRED_H = ["RouteId", "Start_Dist", "End_Dist", "Length_m"]
 REQUIRED_V = ["RouteId", "Start_Dist", "End_Dist", "Length_m"]
@@ -115,6 +119,52 @@ def check_zm_completeness(series):
             zero_m_rows += 1
 
     return zero_z_rows, zero_m_rows
+
+def find_curve_overlaps(df: pd.DataFrame):
+    """Curves that cover the same reference points as an earlier curve in the
+    same chunk (RouteId + Part), by more than CURVE_OVERLAP_TOL_FT. Curves do
+    not overlap by design; where two do, the 4D curve fields count the length
+    twice. Returns (number of curves, lines describing the first
+    MAX_LISTED_ROWS), or (None, []) if the reference point columns are not in
+    the file."""
+    need = {"RouteId", "Calibrated_Start_MP", "Calibrated_End_MP"}
+    if not need.issubset(df.columns):
+        return None, []
+    s_mp = pd.to_numeric(df["Calibrated_Start_MP"], errors="coerce")
+    e_mp = pd.to_numeric(df["Calibrated_End_MP"], errors="coerce")
+    group_cols = ["RouteId", "Part"] if "Part" in df.columns else ["RouteId"]
+    w = df[group_cols].copy()
+    w["_s"] = np.fmin(s_mp, e_mp)
+    w["_e"] = np.fmax(s_mp, e_mp)
+    w = w.dropna(subset=["_s", "_e"]).sort_values(group_cols + ["_s", "_e"], kind="stable")
+    # the furthest end of the curves before each one in its chunk
+    w["_cm"] = w.groupby(group_cols, sort=False)["_e"].cummax()
+    prev_end = w.groupby(group_cols, sort=False)["_cm"].shift()
+    tol_mi = CURVE_OVERLAP_TOL_FT / 5280.0
+    over = (w["_s"] < prev_end - tol_mi).to_numpy()
+    n = int(over.sum())
+    lines = []
+    for _, r in w[over].head(MAX_LISTED_ROWS).iterrows():
+        part = f" Part {r['Part']}" if "Part" in w.columns else ""
+        lines.append(f"   {str(r['RouteId']):<20}{part} curve at MP {r['_s']:.4f}-{r['_e']:.4f} "
+                     f"overlaps an earlier curve (ends at MP {float(prev_end[_]):.4f})")
+    if n > MAX_LISTED_ROWS:
+        lines.append(f"   ... and {n - MAX_LISTED_ROWS:,} more")
+    return n, lines
+
+
+def report_curve_overlaps(df: pd.DataFrame, kind: str):
+    n, lines = find_curve_overlaps(df)
+    if n is None:
+        print(f"\nCurve overlap check skipped (no Calibrated_Start_MP/Calibrated_End_MP columns).")
+    elif n:
+        print(f"\nWARNING: {n:,} {kind} curve(s) cover reference points already covered by another "
+              f"curve in the same chunk (the 4D curve fields count that length twice).")
+        for line in lines:
+            print(line)
+    else:
+        print(f"\nNo {kind} curves overlap within a chunk.")
+
 
 def validate_horizontal(df: pd.DataFrame):
     issues = []
@@ -431,6 +481,7 @@ def main():
             if r: print(f"\nRadius_m min/mean/max: {r[0]:.2f} / {r[1]:.2f} / {r[2]:.2f}")
             l = summarize_numeric(h, "Length_m")
             if l: print(f"Length_m min/mean/max: {l[0]:.2f} / {l[1]:.2f} / {l[2]:.2f}")
+            report_curve_overlaps(h, "horizontal")
             
     # ---------------- Vertical ----------------
     if args.vertical_csv:
@@ -457,6 +508,7 @@ def main():
             if k: print(f"\nK_Value min/mean/max: {k[0]:.2f} / {k[1]:.2f} / {k[2]:.2f}")
             l = summarize_numeric(v, "Length_m")
             if l: print(f"Length_m min/mean/max: {l[0]:.2f} / {l[1]:.2f} / {l[2]:.2f}")
+            report_curve_overlaps(v, "vertical")
             
     # ---------------- Grades ----------------
     if args.grades_csv:
