@@ -24,10 +24,13 @@ the run's settings in run_params.json, or from the command line.
 
 Each route is stitched into continuity chunks (core.rat_core.
 build_route_continuity_chunks); very long chunks are split into padded
-pieces for parallel processing, and each piece reports only the curves,
-grades and vertices within its own milepost range, so no two pieces report
-the same output. Elevations come from the USGS 3DEP 1 m DEM, cached in
-align_1m_cache under the DEM directory.
+pieces for parallel processing. Each piece reports only the grades and
+vertices within its own milepost range. A curve near a cut can be found by
+both pieces, a little differently in each, so each piece reports every
+curve that reaches into its own range, and the curves at each cut are
+settled once all the pieces are back (resolve_split_curves): each stretch
+of road gets its curves from one piece only. Elevations come from the USGS
+3DEP 1 m DEM, cached in align_1m_cache under the DEM directory.
 
 The vertex table is kept on disk while the run works on it (VertexStore),
 so the size of a State's table is not limited by memory: the workers'
@@ -36,7 +39,7 @@ the sort and every output written from the table go one group of routes at
 a time, and the network crossings are found one latitude band at a time.
 
 CREATED BY: Federal Highway Administration, Office of Highway Policy Information.
-VERSION: 3.3, December 28, 2026
+VERSION: 3.3, December 30, 2026
 """
 import os
 import glob
@@ -560,6 +563,50 @@ def map_crossings_by_band(slim: SlimBands, n_total: int, state_fips: str):
 
 
 # ---------------------------------------------------------------------------
+# Curves at the cuts between split pieces
+# ---------------------------------------------------------------------------
+SPLIT_CURVE_COLS = ["_Emit_Start_MP", "_Emit_End_MP", "_Split"]
+
+
+def resolve_split_curves(df: pd.DataFrame, kind: str, state_fips: str) -> pd.DataFrame:
+    """The curves of split chunks with each stretch of road taken from one piece.
+
+    A long chunk is split into pieces that are smoothed separately, each with
+    extra line on both sides (core.rat_core.split_chunks_for_parallelism). A
+    curve near a cut is found by both pieces, and the two can place or divide
+    it a little differently, so a rule that each piece applies by itself
+    (such as keeping the curves whose midpoint is in its range) can keep both
+    versions. Here the pieces of a chunk are taken in order. A piece keeps its
+    curves that start in its own range, or before it if they run into it, and
+    that do not start before the end of a curve already kept from the pieces
+    before it. So the piece before a cut keeps a curve that crosses the cut,
+    and the piece after it starts where that curve ends.
+
+    Curves of chunks that were not split are not changed. The marker columns
+    (_Emit_Start_MP, _Emit_End_MP, _Split) are removed.
+    """
+    if df.empty or "_Split" not in df.columns:
+        return df.drop(columns=SPLIT_CURVE_COLS, errors="ignore")
+    split = df["_Split"].fillna(False).astype(bool).to_numpy()
+    drop_idx = []
+    if split.any():
+        eps = 1e-9
+        for _, grp in df[split].groupby(["RouteId", "Part"], sort=False):
+            covered = -np.inf       # end of the curves kept from the pieces before
+            for (a, b), piece in grp.groupby(["_Emit_Start_MP", "_Emit_End_MP"], sort=True):
+                s = piece["Calibrated_Start_MP"].to_numpy(float)
+                e = piece["Calibrated_End_MP"].to_numpy(float)
+                keep = (s >= covered - eps) & (s < b) & (e > a)
+                drop_idx.extend(piece.index[~keep])
+                if keep.any():
+                    covered = max(covered, float(e[keep].max()))
+    if drop_idx:
+        logging.info(f"[{state_fips}] {len(drop_idx):,} {kind} curve(s) found by both pieces at a cut "
+                     f"between split pieces were dropped (the other piece's curves were kept).")
+    return df.drop(index=drop_idx).drop(columns=SPLIT_CURVE_COLS, errors="ignore")
+
+
+# ---------------------------------------------------------------------------
 # Multiprocessing Worker Function
 # ---------------------------------------------------------------------------
 def process_chunk(route_id: str, item: dict, dem_dir: str, params: dict,
@@ -569,9 +616,11 @@ def process_chunk(route_id: str, item: dict, dem_dir: str, params: dict,
     work item: a whole continuity chunk, or one padded piece of a long
     chunk (see split_chunks_for_parallelism).
 
-    For a split piece, the output is cut to the piece's own (unpadded)
-    milepost range, so adjacent pieces never report the same curve or
-    vertex.
+    For a split piece, the vertices and grade segments are cut to the
+    piece's own (unpadded) milepost range. The curves are every curve that
+    reaches into that range, marked with the range (_Emit_Start_MP,
+    _Emit_End_MP, _Split); where two pieces report the same stretch of road,
+    resolve_split_curves keeps one piece's curves once all pieces are back.
     """
     h_all, v_all, g_all, health_stats, vtx_dfs = [], [], [], [], []
 
@@ -657,11 +706,15 @@ def process_chunk(route_id: str, item: dict, dem_dir: str, params: dict,
             c["FSystem"] = item["f_sys"]
             c["geometry"] = _geometry(c["Start_Dist"], c["End_Dist"], f"{kind} curve")
 
-            # A curve crossing a split boundary belongs to the piece that
-            # holds its midpoint. For unsplit chunks this keeps everything.
-            mid_mp = (c["Calibrated_Start_MP"] + c["Calibrated_End_MP"]) / 2.0
-            if not (emit_start_mp <= mid_mp <= emit_end_mp):
+            # Every curve that reaches into this item's own range is
+            # reported, with the range; at a cut between split pieces the
+            # curves are settled later (resolve_split_curves). For unsplit
+            # chunks this keeps everything.
+            if c["Calibrated_End_MP"] <= emit_start_mp or c["Calibrated_Start_MP"] >= emit_end_mp:
                 continue
+            c["_Emit_Start_MP"] = emit_start_mp
+            c["_Emit_End_MP"] = emit_end_mp
+            c["_Split"] = bool(item.get("is_split", False))
 
             if item.get("is_split", False):
                 curve_len_ft = (c["End_Dist"] - c["Start_Dist"]) * FEET_PER_METER
@@ -2065,7 +2118,8 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
     # Continuity chunks, built once per route from all of its records.
     # A chunk (a "Part") ends only where the route itself breaks, or where
     # a very long chunk is split for parallel processing
-    # (split_chunks_for_parallelism), whose pieces do not overlap.
+    # (split_chunks_for_parallelism); the curves at the cuts are settled
+    # after the run (resolve_split_curves).
     # ------------------------------------------------------------------
     logging.info(f"  Building route continuity chunks for {df['RouteId'].nunique():,} routes...")
     work_items = []      # list of (route_id, work_item_dict, item_subset)
@@ -2163,8 +2217,10 @@ def _run_state_alignment(state_fips: str, out_dir: str, dem_dir: str, user_param
 
     progress_ui.close()
 
-    df_h = pd.DataFrame(all_h)
-    df_v = pd.DataFrame(all_v)
+    # Curves at the cuts between split pieces: one piece's curves for each
+    # stretch of road (resolve_split_curves).
+    df_h = resolve_split_curves(pd.DataFrame(all_h), "horizontal", state_fips)
+    df_v = resolve_split_curves(pd.DataFrame(all_v), "vertical", state_fips)
     df_g = pd.DataFrame(all_g)
     df_health = pd.DataFrame(all_health)
 
