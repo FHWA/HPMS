@@ -2,7 +2,7 @@
 ## Technical Manual
 
 *Federal Highway Administration, Office of Highway Policy Information*
-*December 28, 2026*
+*December 30, 2026*
 
 ---
 
@@ -619,12 +619,14 @@ Statewide runs split the work across processor cores. The number of worker proce
 
 - **Alignment.** One task is one continuity chunk. A chunk longer than `MAX_CHUNK_SPLIT_MILES` (default 25 miles) is cut into equal pieces so that one worker is not handed an entire route:
 
-$$
-n_p = \left\lceil \frac{L}{L_{\max}} \right\rceil, \qquad L_p = \frac{L}{n_p} \qquad \text{(2.9)}
-$$
+  $$
+  n_p = \left\lceil \frac{L}{L_{\max}} \right\rceil, \qquad L_p = \frac{L}{n_p} \qquad \text{(2.9)}
+  $$
 
-  where $L$ is the chunk length, $L_{\max}$ is the 25-mile limit, $n_p$ is the number of pieces, and $L_p$ is the length of each piece. Each piece is processed with an extra `CHUNK_SPLIT_PADDING_FT` (default 20,000 feet) of the chunk on each side so that smoothing near the cut has enough line on both sides. A piece reports only the vertices inside its own range and only the curves whose midpoint falls inside its own range, so no curve or vertex is reported twice. The 20,000-foot margin is more than twice the longest curve found in testing (about 8,400 feet).
+  where $L$ is the chunk length, $L_{\max}$ is the 25-mile limit, $n_p$ is the number of pieces, and $L_p$ is the length of each piece. Each piece is processed with an extra `CHUNK_SPLIT_PADDING_FT` (default 20,000 feet) of the chunk on each side so that smoothing near the cut has enough line on both sides. A piece reports only the vertices and grade segments inside its own range, and the curves that reach into its own range; the curves at each cut are settled once all the pieces are back (Section 4.7), so no curve or vertex is reported twice. The 20,000-foot margin is more than twice the longest curve found in testing (about 8,400 feet).
+
 - **4D enrichment.** The work is split the same way as in the alignment tool, one task per continuity chunk or piece, so each route is smoothed once. A second set of tasks, one per route, then assigns elevations to the route's HPMS records from the route's whole profile (Chapter 8).
+
 - **Plan and profile.** One route is processed in a single process.
 
 The worker processes of a run share the lidar cache used for bridge decks. A file one worker is downloading is waited for by the others, and requests to the lidar servers are spaced across all of them (Section 5.2.11).
@@ -638,7 +640,7 @@ A State's vertex table can be larger than the computer's memory. California, wit
 3. **Crossings, one latitude band at a time.** The State is cut into latitude bands of about `VTX_BAND_ROWS` vertices each (default 10 million, estimated from where the HPMS records lie). Each band holds its own vertices and the vertices of the bands on either side within the crossing search radius of its edges, so every pair of vertices within the radius of one of the band's own vertices is in the band (Section 7.1).
 4. **Outputs, one group at a time.** The vertex table, the structure span list and the vertices GeoPackage are written group by group, and the crossing points, the summary counts and the structure span report are gathered group by group. The dashboard's two vertex charts (IRI and roughness proxy; elevation profile) use every vertex up to `DASHBOARD_MAX_VERTICES` (default 5 million), and every *n*-th vertex beyond that.
 
-The outputs are the same as they would be from the whole table at once; only the dashboard's vertex charts are drawn from fewer points for a State with more than `DASHBOARD_MAX_VERTICES` vertices. The work folder is `align_vertex_work` in the DEM folder (`VTX_WORK_DIR` to put it elsewhere), with a subfolder for each run, which is removed when the run ends, whether or not it finished. It needs about 190 bytes for each vertex at its largest, plus about 50 bytes for each vertex during the crossing search: about 47 GB for California with all functional systems. It should be on a local drive, not one that is synchronized to the cloud.
+The outputs are the same as they would be from the whole table at once; only the dashboard's vertex charts are drawn from fewer points for a State with more than `DASHBOARD_MAX_VERTICES` vertices. The work folder is `align_vertex_work` in the DEM folder (`VTX_WORK_DIR` to put it elsewhere), with a subfolder for each run, which is removed when the run ends, whether or not it finished. It needs about 310 bytes for each vertex at its largest: about 60 GB for California with all functional systems. It should be on a local drive, not one that is synchronized to the cloud.
 
 ---
 
@@ -1122,7 +1124,11 @@ The output also gives each curve's distances along the route, in meters: the PC 
 
 ### 4.7 Curves at the Ends of Split Pieces
 
-When a long chunk is split for parallel processing, each piece is smoothed and searched with 20,000 feet of extra line on each side (Section 2.7). A curve found near a cut is found in both pieces. Each piece keeps only the curves whose midpoint, in reference points, lies within its own unpadded range, so each curve is reported once and is measured from a piece that contains all of it. If a curve found in a split piece is at least 90 percent as long as the padding, the Run Log warns that the padding should be increased.
+When a long chunk is split for parallel processing, each piece is smoothed and searched with 20,000 feet of extra line on each side (Section 2.7). A curve found near a cut is found in both pieces, and the two pieces can place it or divide it a little differently, since each is smoothed on its own. A rule that each piece applies by itself, such as keeping the curves whose midpoint lies within its own range, can then keep both versions: in the California run of December 28, 2026, the two versions of a curve on SHS_036 had midpoints 0.003 mile apart, one on each side of the cut, and both were kept.
+
+Each piece therefore reports every curve that reaches into its own unpadded range, and the curves at each cut are settled once all the pieces of the chunk are back. The pieces are taken in order. A piece keeps its curves that start within its own range, or before it if they run into it, and that do not start before the end of a curve already kept from the pieces before it. The piece before a cut keeps a curve that crosses the cut, and the piece after the cut starts where that curve ends. Each stretch of road therefore gets its curves from one piece only, and each curve kept is measured from a piece that contains all of it. The Run Log gives the number of horizontal and vertical curves dropped this way. Curves of chunks that are not split are not affected.
+
+If a curve found in a split piece is at least 90 percent as long as the padding, the Run Log warns that the padding should be increased.
 
 ---
 
@@ -2113,8 +2119,8 @@ Each check either fails the file or gives a warning. A failure means the file is
 
 | File | Fails the file | Gives a warning |
 | :--- | :--- | :--- |
-| Horizontal curves | A required column is missing (`RouteId`, `Start_Dist`, `End_Dist`, `Length_m`); a length of zero or less; an end distance not greater than the start distance | A radius of zero or less; a direction other than Left or Right; a class other than A to F |
-| Vertical curves | The same as for horizontal curves | A K value of zero or less; a type other than CREST or SAG; a vertical curve class other than A to F; a file from an earlier version with `Grade_Bin` and no `VC_Class` |
+| Horizontal curves | A required column is missing (`RouteId`, `Start_Dist`, `End_Dist`, `Length_m`); a length of zero or less; an end distance not greater than the start distance | A radius of zero or less; a direction other than Left or Right; a class other than A to F; within any part of a route, a curve that covers reference points already covered by another curve by more than 0.1 foot (`CURVE_OVERLAP_TOL_FT`), with the first 10 listed. Curves do not overlap by design; where two do, the 4D curve fields count that length twice |
+| Vertical curves | The same as for horizontal curves | A K value of zero or less; a type other than CREST or SAG; a vertical curve class other than A to F; a file from an earlier version with `Grade_Bin` and no `VC_Class`; overlapping curves, as for horizontal curves |
 | Grade segments | A required column is missing; a grade class other than A to F; an end distance not greater than the start distance; a length that differs from the distance between the ends by more than 0.1 foot; within any part of a route, a gap or overlap of more than 0.1 foot between consecutive segments | None |
 | Vertices (only `RouteId`, `Part`, and `Milepost` are read) | `RouteId` or `Milepost` is missing; reference points that reverse direction within a part of a route (they may decrease throughout, as in a decreasing reference point plan and profile run) | No `Part` column, so reference points are checked over the whole route |
 | Section scores | A required column is missing; an end reference point not greater than the begin; a missing or invalid class | None |

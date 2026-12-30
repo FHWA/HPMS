@@ -140,7 +140,7 @@ A shapefile cuts field names to 10 characters (`begin_poin`, `facility_t`, `thro
 | Control | Use |
 | :--- | :--- |
 | **Output Directory** | Where results are written. Statewide outputs go to a subfolder `Output_State_XX`, and county runs to `Output_State_XX_County_CCC`. |
-| **DEM Directory** | Where elevation tiles are cached (default `elevation_cache` in the folder the GUI was started from). Keep this folder between runs: downloading tiles is the slowest part of a large run, and cached tiles are reused. The 1 m tiles are stored in its `align_1m_cache` subfolder. A statewide alignment run also keeps its vertex table in an `align_vertex_work` subfolder while it works on it, and removes it when the run ends. For a large State this needs a lot of free space (about 47 GB for California with all functional systems), so keep the DEM Directory on a local drive with room to spare, not on OneDrive. |
+| **DEM Directory** | Where elevation tiles are cached (default `elevation_cache` in the folder the GUI was started from). Keep this folder between runs: downloading tiles is the slowest part of a large run, and cached tiles are reused. The 1 m tiles are stored in its `align_1m_cache` subfolder. A statewide alignment run also keeps its vertex table in an `align_vertex_work` subfolder while it works on it, and removes it when the run ends. For a large State this needs a lot of free space (about 60 GB for California with all functional systems), so keep the DEM Directory on a local drive with room to spare, not on OneDrive. |
 
 ### 4.3 Output / Mode Selection
 
@@ -365,7 +365,7 @@ python tools/rat_results_validator.py
 
 ### 8.1 Results validator (`rat_results_validator.py`)
 
-Checks output files for missing columns, impossible values, gaps or overlaps in grade segments, reference point order and complete section scores. The GUI runs it after alignment runs. It writes `qa_validation_report_XX_YYYYMMDD_vN.txt` beside the files it checked and ends with PASS or FAILED. The Run Log shows when the check of each State starts and how long it took. Where RAT replaced the 4D curve and grade fields and a record's CURVES_A–F or GRADES_A–F do not add up to its section length, the report lists the first 10 such records (`MAX_LISTED_ROWS` near the top of the script).
+Checks output files for missing columns, impossible values, gaps or overlaps in grade segments, horizontal or vertical curves that overlap, reference point order and complete section scores. The GUI runs it after alignment runs. It writes `qa_validation_report_XX_YYYYMMDD_vN.txt` beside the files it checked and ends with PASS or FAILED. The Run Log shows when the check of each State starts and how long it took. Where RAT replaced the 4D curve and grade fields and a record's CURVES_A–F or GRADES_A–F do not add up to its section length, the report lists the first 10 such records (`MAX_LISTED_ROWS` near the top of the script).
 
 ### 8.2 Span check (`rat_structure_span_check.py`)
 
